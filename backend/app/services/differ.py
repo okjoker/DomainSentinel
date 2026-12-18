@@ -257,6 +257,11 @@ def diff_dns(old_dns: dict | None, new_dns: dict | None) -> dict:
 
 
 def diff_result(old_result: dict | None, new_result: dict | None) -> dict:
+    if old_result is None or new_result is None:
+        # Matches the other dimensions: a missing artifact on either side is
+        # "no comparison possible", never a change. Comparing against an empty
+        # result otherwise reports every field as newly appearing.
+        return {"available": False, "changed": False}
     old = parse_highlights(old_result)
     new = parse_highlights(new_result)
     tech_added = sorted(set(new["technologies"]) - set(old["technologies"]))
@@ -291,7 +296,7 @@ def diff_result(old_result: dict | None, new_result: dict | None) -> dict:
         ]
     )
     return {
-        "available": old_result is not None and new_result is not None,
+        "available": True,
         "changed": bool(changed),
         "now_malicious": new["malicious"],
         "verdict_change": verdict_change,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import enum
 from datetime import datetime, timezone
+from typing import Literal
 
 from sqlalchemy import (
     JSON,
@@ -15,6 +16,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     String,
     Text,
 )
@@ -27,6 +29,38 @@ from .db import Base
 def utcnow() -> datetime:
     """Naive UTC timestamp."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# A domain's severity tag sets how often it is scanned. This mapping is the single
+# source of truth: the API derives Domain.interval_hours from it (which is what
+# the scheduler reads), and the db.py backfill builds its SQL from it.
+DomainSeverity = Literal["high", "medium", "low"]
+SEVERITY_INTERVAL_HOURS: dict[str, float] = {
+    "high": 24.0,     # daily
+    "medium": 168.0,  # weekly
+    "low": 720.0,     # monthly (30 days)
+}
+DEFAULT_DOMAIN_SEVERITY: DomainSeverity = "medium"
+
+
+def interval_for_severity(severity: str) -> float:
+    """Scan interval, in hours, for a domain severity."""
+    return SEVERITY_INTERVAL_HOURS[severity]
+
+
+def severity_for_interval(hours: float | None) -> str:
+    """The severity whose cadence covers ``hours``: <=24h high, <=168h medium, else low.
+
+    Used to tag domains that predate severity. ``None`` maps to the most frequent
+    tier, matching the scheduler's fallback to the (daily) default interval.
+    """
+    tiers = sorted(SEVERITY_INTERVAL_HOURS.items(), key=lambda item: item[1])
+    if hours is None:
+        return tiers[0][0]
+    for severity, cadence in tiers:
+        if hours <= cadence:
+            return severity
+    return tiers[-1][0]
 
 
 class ScanStatus(str, enum.Enum):
@@ -44,7 +78,15 @@ class Domain(Base):
     url: Mapped[str] = mapped_column(String(2048), index=True)
     label: Mapped[str | None] = mapped_column(String(255), nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
-    interval_hours: Mapped[float] = mapped_column(Float, default=24.0)
+    # high | medium | low (see SEVERITY_INTERVAL_HOURS). A plain string rather than
+    # a native enum, so adding the column to an existing database is one ADD COLUMN.
+    severity: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=DEFAULT_DOMAIN_SEVERITY
+    )
+    # Always the severity's cadence; set alongside it by the API.
+    interval_hours: Mapped[float] = mapped_column(
+        Float, default=SEVERITY_INTERVAL_HOURS[DEFAULT_DOMAIN_SEVERITY]
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     next_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
@@ -92,6 +134,12 @@ class Scan(Base):
 
 class Diff(Base):
     __tablename__ = "diffs"
+    # One diff per ordered scan pair. Enforced in the database so that two
+    # workers finalizing the same scan concurrently cannot both insert one.
+    # Existing databases get this via _INDEX_MIGRATIONS in db.py.
+    __table_args__ = (
+        Index("ux_diffs_scan_pair", "from_scan_id", "to_scan_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     domain_id: Mapped[int] = mapped_column(

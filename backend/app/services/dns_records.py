@@ -31,7 +31,13 @@ _LOOKUP_TIMEOUT = 10.0
 
 
 def _hostname(url: str) -> str:
-    return urlparse(url).netloc or urlparse(f"//{url}").netloc or url
+    """Bare hostname for DNS lookups.
+
+    Uses ``hostname`` rather than ``netloc`` so a port or userinfo does not end
+    up in the query name -- ``example.com:8443`` resolves to nothing.
+    """
+    parsed = urlparse(url if "//" in url else f"//{url}")
+    return (parsed.hostname or url).strip().rstrip(".")
 
 
 async def collect(url: str, scan_uuid: str | None = None) -> dict:

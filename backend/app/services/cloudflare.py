@@ -120,6 +120,8 @@ class CloudflareClient:
         )
         if resp.status_code == 404:
             return None
+        if resp.status_code == 429:
+            raise CloudflareRateLimited()
         if resp.status_code >= 400:
             raise CloudflareError(f"get_screenshot failed ({resp.status_code})")
         return resp.content
@@ -128,6 +130,8 @@ class CloudflareClient:
         resp = await self._client.get(f"/har/{scan_id}")
         if resp.status_code == 404:
             return None
+        if resp.status_code == 429:
+            raise CloudflareRateLimited()
         if resp.status_code >= 400:
             raise CloudflareError(f"get_har failed ({resp.status_code})")
         return resp.json()
@@ -136,6 +140,8 @@ class CloudflareClient:
         resp = await self._client.get(f"/dom/{scan_id}")
         if resp.status_code == 404:
             return None
+        if resp.status_code == 429:
+            raise CloudflareRateLimited()
         if resp.status_code >= 400:
             raise CloudflareError(f"get_dom failed ({resp.status_code})")
         return resp.text
@@ -147,11 +153,17 @@ class CloudflareClient:
 class FakeCloudflareClient:
     """Offline synthetic scanner. Results are immediately ready (no polling delay)."""
 
+    _MAX_TRACKED_SCANS = 1000
+
     def __init__(self) -> None:
         self._urls: dict[str, str] = {}
 
     async def create_scan(self, url: str, screenshot_resolutions: list[str]) -> str:
         scan_id = uuidlib.uuid4().hex
+        # The client is a cached singleton, so drop the oldest entries instead of
+        # growing without bound on a long-running demo instance.
+        while len(self._urls) >= self._MAX_TRACKED_SCANS:
+            self._urls.pop(next(iter(self._urls)))
         self._urls[scan_id] = url
         return scan_id
 

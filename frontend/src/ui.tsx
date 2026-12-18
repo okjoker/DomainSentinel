@@ -1,14 +1,25 @@
-import { SEVERITY_STYLES, SIGNAL_LABELS, STATUS_STYLES } from "./format";
+import type { DomainSeverity } from "./api";
+import {
+  DOMAIN_SEVERITY_DOTS,
+  DOMAIN_SEVERITY_OPTIONS,
+  SEVERITY_STYLES,
+  SIGNAL_LABELS,
+  STATUS_STYLES,
+  scanCadence,
+} from "./format";
 
 export function Badge({
   children,
   className = "",
+  title,
 }: {
   children: React.ReactNode;
   className?: string;
+  title?: string;
 }) {
   return (
     <span
+      title={title}
       className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${className}`}
     >
       {children}
@@ -16,9 +27,67 @@ export function Badge({
   );
 }
 
-export function SeverityBadge({ severity }: { severity: string | null }) {
+// Severity of a detected change (none/low/medium/high).
+export function SeverityBadge({ severity, title }: { severity: string | null; title?: string }) {
   const key = severity ?? "none";
-  return <Badge className={SEVERITY_STYLES[key] ?? SEVERITY_STYLES.none}>{key}</Badge>;
+  return (
+    <Badge className={SEVERITY_STYLES[key] ?? SEVERITY_STYLES.none} title={title}>
+      {key}
+    </Badge>
+  );
+}
+
+// The domain's own severity, which sets its scan schedule. Deliberately unlike
+// SeverityBadge (outlined, square-cornered, colored dot, cadence) so the two
+// aren't mistaken for each other.
+export function DomainSeverityTag({
+  severity,
+  intervalHours,
+}: {
+  severity: DomainSeverity;
+  intervalHours: number;
+}) {
+  const label = DOMAIN_SEVERITY_OPTIONS.find((o) => o.value === severity)?.label ?? severity;
+  const cadence = scanCadence(intervalHours);
+  return (
+    <span
+      title={`Domain severity: ${severity} — scanned ${cadence}`}
+      className="inline-flex shrink-0 items-center gap-1.5 rounded border border-ink-600 px-1.5 py-0.5 text-xs text-slate-400"
+    >
+      <span
+        className={`h-1.5 w-1.5 rounded-full ${DOMAIN_SEVERITY_DOTS[severity] ?? "bg-slate-500"}`}
+      />
+      <span className="font-medium text-slate-200">{label}</span>
+      <span>· {cadence}</span>
+    </span>
+  );
+}
+
+export function DomainSeveritySelect({
+  value,
+  onChange,
+  disabled,
+  className = "",
+}: {
+  value: DomainSeverity;
+  onChange: (severity: DomainSeverity) => void;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <select
+      className={`input disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+      value={value}
+      disabled={disabled}
+      onChange={(e) => onChange(e.target.value as DomainSeverity)}
+    >
+      {DOMAIN_SEVERITY_OPTIONS.map((o) => (
+        <option key={o.value} value={o.value}>
+          {`${o.label} · ${o.cadence} scans`}
+        </option>
+      ))}
+    </select>
+  );
 }
 
 export function StatusBadge({ status }: { status: string | null }) {

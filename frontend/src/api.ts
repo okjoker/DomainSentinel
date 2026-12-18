@@ -1,10 +1,16 @@
 // Typed client for the DomainSentinel REST API (same-origin "/api").
 
+// A domain's own severity, which sets its scan schedule. Not the severity of a
+// detected change (Diff.severity / last_diff_severity).
+export type DomainSeverity = "high" | "medium" | "low";
+
 export interface DomainBase {
   id: number;
   url: string;
   label: string | null;
   active: boolean;
+  severity: DomainSeverity;
+  // Derived from severity: 24 (high), 168 (medium) or 720 (low).
   interval_hours: number;
   created_at: string;
   last_scan_at: string | null;
@@ -161,13 +167,30 @@ export const api = {
   info: () => fetch("/api/info").then(handle<AppInfo>),
   listDomains: () => fetch("/api/domains").then(handle<DomainSummary[]>),
   getDomain: (id: number) => fetch(`/api/domains/${id}`).then(handle<DomainDetail>),
-  addDomain: (body: { url: string; label?: string; interval_hours?: number; scan_now?: boolean }) =>
+  // severity defaults to "medium" server-side; interval_hours is no longer accepted (422).
+  addDomain: (body: { url: string; label?: string; severity?: DomainSeverity; scan_now?: boolean }) =>
     fetch("/api/domains", {
       method: "POST",
       headers: jsonHeaders,
       body: JSON.stringify(body),
     }).then(handle<DomainDetail>),
-  deleteDomain: (id: number) => fetch(`/api/domains/${id}`, { method: "DELETE" }),
+  updateDomain: (
+    id: number,
+    body: { label?: string; severity?: DomainSeverity; active?: boolean },
+  ) =>
+    fetch(`/api/domains/${id}`, {
+      method: "PATCH",
+      headers: jsonHeaders,
+      body: JSON.stringify(body),
+    }).then(handle<DomainDetail>),
+  // 204 with no body, so this checks the status instead of parsing JSON --
+  // without it a failed delete still resolves and the UI navigates away.
+  deleteDomain: async (id: number) => {
+    const res = await fetch(`/api/domains/${id}`, { method: "DELETE" });
+    if (!res.ok) {
+      throw new Error((await res.text()) || `${res.status} ${res.statusText}`);
+    }
+  },
   scanDomain: (id: number) =>
     fetch(`/api/domains/${id}/scan`, { method: "POST" }).then(handle<DomainDetail>),
   listDiffs: (id: number) => fetch(`/api/domains/${id}/diffs`).then(handle<Diff[]>),

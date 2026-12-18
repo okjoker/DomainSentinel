@@ -1,5 +1,7 @@
 // Small presentation helpers shared across pages.
 
+import type { DomainSeverity } from "./api";
+
 // Timestamps within this many seconds of "now" in the future are treated as
 // clock skew and shown as "just now" rather than "in the future".
 const CLOCK_SKEW_TOLERANCE_S = 120;
@@ -44,6 +46,32 @@ export const SEVERITY_STYLES: Record<string, string> = {
   medium: "bg-amber-900/40 text-amber-300 border-amber-700",
   high: "bg-red-900/50 text-red-300 border-red-700",
 };
+
+// A domain's own severity, which sets how often it is scanned. Not to be
+// confused with SEVERITY_STYLES above, which grades a detected *change*.
+export const DOMAIN_SEVERITY_OPTIONS: {
+  value: DomainSeverity;
+  label: string;
+  cadence: string;
+  intervalHours: number;
+}[] = [
+  { value: "high", label: "High", cadence: "daily", intervalHours: 24 },
+  { value: "medium", label: "Medium", cadence: "weekly", intervalHours: 168 },
+  { value: "low", label: "Low", cadence: "monthly", intervalHours: 720 },
+];
+
+export const DOMAIN_SEVERITY_DOTS: Record<DomainSeverity, string> = {
+  high: "bg-red-400",
+  medium: "bg-amber-400",
+  low: "bg-sky-400",
+};
+
+// Scan interval as a cadence phrase: 24 → "daily", 168 → "weekly",
+// 720 → "monthly", anything else → "every Nh".
+export function scanCadence(intervalHours: number): string {
+  const match = DOMAIN_SEVERITY_OPTIONS.find((o) => o.intervalHours === intervalHours);
+  return match ? match.cadence : `every ${intervalHours}h`;
+}
 
 export const STATUS_STYLES: Record<string, string> = {
   QUEUED: "bg-slate-700/50 text-slate-300 border-slate-600",

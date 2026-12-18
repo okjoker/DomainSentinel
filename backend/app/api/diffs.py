@@ -11,7 +11,7 @@ from ..db import get_session
 from ..models import Diff, Scan, ScanStatus
 from ..schemas import DiffOut, diff_to_out
 from ..services import scanner
-from ..storage import get_blob_store
+from ..storage import BlobNotFound, get_blob_store
 
 router = APIRouter(prefix="/api", tags=["diffs"])
 
@@ -45,6 +45,14 @@ async def compute_domain_diff(
     to_scan: int = Query(..., description="later scan id"),
     session: AsyncSession = Depends(get_session),
 ):
+    if from_scan == to_scan:
+        raise HTTPException(status_code=400, detail="cannot diff a scan against itself")
+    if from_scan > to_scan:
+        # Scan ids are monotonic, so this would store a backwards diff -- and as a
+        # distinct row from the forward one, since the pair is ordered.
+        raise HTTPException(
+            status_code=400, detail="from_scan must be older (lower id) than to_scan"
+        )
     earlier = await session.get(Scan, from_scan)
     later = await session.get(Scan, to_scan)
     for scan in (earlier, later):
@@ -70,5 +78,8 @@ async def get_diff_screenshot(diff_id: int, session: AsyncSession = Depends(get_
     diff = await session.get(Diff, diff_id)
     if diff is None or not diff.screenshot_diff_key:
         raise HTTPException(status_code=404, detail="no screenshot diff available")
-    data = await get_blob_store().get(diff.screenshot_diff_key)
+    try:
+        data = await get_blob_store().get(diff.screenshot_diff_key)
+    except BlobNotFound:
+        raise HTTPException(status_code=404, detail="diff image is missing from storage")
     return Response(content=data, media_type="image/png")

@@ -28,7 +28,8 @@ def _resolve_static_dir(settings) -> Path | None:
         path = Path(settings.static_dir)
     else:
         path = Path(__file__).resolve().parents[2] / "frontend" / "dist"
-    return path if path.exists() else None
+    # Resolved once here so the SPA handler can containment-check against it.
+    return path.resolve() if path.exists() else None
 
 
 @asynccontextmanager
@@ -85,15 +86,35 @@ def create_app() -> FastAPI:
         if assets.exists():
             app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
+        index_html = static_dir / "index.html"
+
+        def _safe_candidate(full_path: str) -> Path | None:
+            """Resolve a request path inside the SPA dir, or None if it escapes.
+
+            Starlette does not normalize percent-encoded segments in a ``:path``
+            param, so ``/..%2F..%2F.env`` arrives here as a literal ``../../.env``.
+            Resolving and then checking containment is what makes that safe --
+            never join the raw path and serve whatever lands.
+            """
+            if not full_path:
+                return None
+            try:
+                candidate = (static_dir / full_path).resolve()
+            except (OSError, ValueError):  # NUL bytes, over-long names, bad UNC
+                return None
+            if candidate != static_dir and static_dir not in candidate.parents:
+                return None
+            return candidate if candidate.is_file() else None
+
         @app.get("/{full_path:path}", include_in_schema=False)
         async def spa(full_path: str):
             # API + health routes are matched earlier; never let them fall through to index.html.
             if full_path.startswith(("api/", "healthz")):
                 raise HTTPException(status_code=404, detail="not found")
-            candidate = static_dir / full_path
-            if full_path and candidate.is_file():
+            candidate = _safe_candidate(full_path)
+            if candidate is not None:
                 return FileResponse(candidate)
-            return FileResponse(static_dir / "index.html")
+            return FileResponse(index_html)
 
         logger.info("serving SPA from %s", static_dir)
     else:

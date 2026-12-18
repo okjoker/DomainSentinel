@@ -6,6 +6,12 @@ ready, downloads + stores artifacts and computes a diff against the previous
 completed scan. ``tick`` is the idempotent driver used by both the in-process
 scheduler and ``POST /api/cron/tick``; ``run_scan_now`` is the snappy
 fire-and-forget path used for on-demand scans while the instance is warm.
+
+Both drivers can be live at once (the scheduler is enabled by default *and*
+on-demand scans spawn their own task), so every status transition is claimed
+atomically -- see ``_claim``. An in-flight scan also blocks rescans of its
+domain, so every non-terminal path is bounded by ``_timed_out``: a scan that
+cannot make progress has to fail rather than wedge its domain forever.
 """
 
 from __future__ import annotations
@@ -17,6 +23,8 @@ import time
 from datetime import timedelta
 
 from sqlalchemy import func, select
+from sqlalchemy import update as sa_update
+from sqlalchemy.exc import IntegrityError
 
 from ..config import get_settings
 from ..db import SessionLocal
@@ -54,24 +62,93 @@ async def create_and_queue_scan(session, domain: Domain) -> Scan:
     return scan
 
 
+async def has_active_scan(session, domain_id: int) -> bool:
+    """True when a scan for this domain is queued or in flight."""
+    count = (
+        await session.execute(
+            select(func.count(Scan.id)).where(
+                Scan.domain_id == domain_id, Scan.status.in_(_ACTIVE_STATUSES)
+            )
+        )
+    ).scalar_one()
+    return bool(count)
+
+
+def _started_at(scan: Scan):
+    """When this scan began working: submission time, else creation time."""
+    return scan.submitted_at or scan.created_at
+
+
+def _timed_out(scan: Scan, settings) -> bool:
+    """True once a scan has been in flight longer than the poll timeout.
+
+    Checked on *every* non-terminal path, not just "result not ready", so a
+    persistently rate-limited scan cannot sit in flight indefinitely. That
+    matters because ``tick`` skips domains that have an active scan without
+    advancing ``next_scan_at``: one wedged scan stops the domain being
+    monitored at all.
+    """
+    started = _started_at(scan)
+    if started is None:
+        return False
+    return (utcnow() - started).total_seconds() > settings.scan_poll_timeout_seconds
+
+
+async def _fail(session, scan: Scan, message: str) -> None:
+    scan.status = ScanStatus.FAILED
+    scan.error = message
+    await session.commit()
+
+
+async def _claim(session, scan: Scan, expected: ScanStatus, new: ScanStatus) -> bool:
+    """Atomically move ``scan`` from one status to another.
+
+    Returns False when another worker got there first. The scheduler tick and
+    the on-demand background task both drive the same rows; without this claim a
+    single scan row is submitted to Cloudflare twice (double quota, and the
+    second ``cf_scan_id`` orphans the first).
+    """
+    result = await session.execute(
+        sa_update(Scan)
+        .where(Scan.id == scan.id, Scan.status == expected)
+        .values(status=new)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    await session.refresh(scan)
+    return (result.rowcount or 0) == 1
+
+
 async def submit_scan(session, scan: Scan, domain: Domain) -> bool:
     """QUEUED -> SUBMITTED. Returns True if submitted, False if it should be retried."""
     settings = get_settings()
     cf = get_cf_client()
+
+    # Claimed before the network call so a concurrent driver cannot submit the
+    # same scan. ``submitted_at`` stays unset until Cloudflare accepts it, which
+    # keeps the timeout measured from creation while we are still retrying.
+    if not await _claim(session, scan, ScanStatus.QUEUED, ScanStatus.SUBMITTED):
+        return False
+
     try:
-        scan.cf_scan_id = await cf.create_scan(domain.url, settings.screenshot_resolution_list)
+        cf_scan_id = await cf.create_scan(domain.url, settings.screenshot_resolution_list)
     except CloudflareRateLimited:
+        if _timed_out(scan, settings):
+            await _fail(session, scan, "rate limited by Cloudflare; gave up submitting")
+            logger.warning("scan %s abandoned after repeated rate limits", scan.id)
+            return False
+        scan.status = ScanStatus.QUEUED  # release the claim so a later tick retries
+        await session.commit()
         logger.info("rate limited submitting scan %s; will retry", scan.id)
         return False
     except Exception as exc:  # noqa: BLE001 — record and move on
-        scan.status = ScanStatus.FAILED
-        scan.error = f"submit failed: {exc}"
-        await session.flush()
+        await _fail(session, scan, f"submit failed: {exc}")
         logger.warning("scan %s submit failed: %s", scan.id, exc)
         return False
-    scan.status = ScanStatus.SUBMITTED
+
+    scan.cf_scan_id = cf_scan_id
     scan.submitted_at = utcnow()
-    await session.flush()
+    await session.commit()
     return True
 
 
@@ -81,28 +158,36 @@ async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
     cf = get_cf_client()
     blob = get_blob_store()
 
+    if not scan.cf_scan_id:
+        # Claimed for submission, but Cloudflare has not handed back an id yet --
+        # or the worker died between the claim and the response. There is nothing
+        # to poll; leave it for the submitter, bounded by the usual timeout.
+        if _timed_out(scan, settings):
+            await _fail(session, scan, "no Cloudflare scan id after submission")
+            return True
+        return False
+
     try:
         result = await cf.get_result(scan.cf_scan_id)
     except ScanNotReady:
-        if (
-            scan.submitted_at
-            and (utcnow() - scan.submitted_at).total_seconds() > settings.scan_poll_timeout_seconds
-        ):
-            scan.status = ScanStatus.FAILED
-            scan.error = "timed out waiting for Cloudflare result"
-            await session.flush()
+        if _timed_out(scan, settings):
+            await _fail(session, scan, "timed out waiting for Cloudflare result")
             return True
         return False
     except CloudflareRateLimited:
+        # Transient, but still bounded: an in-flight scan blocks its domain.
+        if _timed_out(scan, settings):
+            await _fail(session, scan, "rate limited by Cloudflare; gave up polling")
+            return True
         return False
     except Exception as exc:  # noqa: BLE001
-        scan.status = ScanStatus.FAILED
-        scan.error = f"result fetch failed: {exc}"
-        await session.flush()
+        await _fail(session, scan, f"result fetch failed: {exc}")
         return True
 
-    scan.status = ScanStatus.FETCHING
-    await session.flush()
+    # Claim the download step so only one worker stores artifacts and computes
+    # the diff. A loser reports whether the winner already reached a terminal state.
+    if not await _claim(session, scan, ScanStatus.SUBMITTED, ScanStatus.FETCHING):
+        return scan.status in (ScanStatus.COMPLETED, ScanStatus.FAILED)
 
     # Artifacts (screenshot/DOM/HAR) are best-effort. Cloudflare can legitimately
     # return an error for an individual artifact — e.g. DOM 400 when none was
@@ -110,7 +195,12 @@ async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
     # otherwise-good scan. We fetch each independently and complete the scan as
     # long as the result JSON (already in hand) is present; soft failures are
     # logged for visibility but do not flip the scan to FAILED.
+    #
+    # Rate limiting is the exception: that is a "come back later", not a missing
+    # artifact, so the scan is handed back for a retry rather than completed with
+    # a permanent hole in its snapshot.
     soft_errors: list[str] = []
+    rate_limited = False
 
     try:
         resolution = settings.screenshot_resolution_list[0]
@@ -119,6 +209,8 @@ async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
             key = _blob_key(domain.id, scan.id, "screenshot.png")
             await blob.put(key, png, "image/png")
             scan.screenshot_key = key
+    except CloudflareRateLimited:
+        rate_limited = True
     except Exception as exc:  # noqa: BLE001
         soft_errors.append(f"screenshot: {exc}")
 
@@ -128,6 +220,8 @@ async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
             key = _blob_key(domain.id, scan.id, "dom.html")
             await blob.put(key, dom.encode("utf-8"), "text/html")
             scan.dom_key = key
+    except CloudflareRateLimited:
+        rate_limited = True
     except Exception as exc:  # noqa: BLE001
         soft_errors.append(f"dom: {exc}")
 
@@ -137,8 +231,16 @@ async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
             key = _blob_key(domain.id, scan.id, "har.json")
             await blob.put(key, json.dumps(har).encode("utf-8"), "application/json")
             scan.har_key = key
+    except CloudflareRateLimited:
+        rate_limited = True
     except Exception as exc:  # noqa: BLE001
         soft_errors.append(f"har: {exc}")
+
+    if rate_limited and not _timed_out(scan, settings):
+        scan.status = ScanStatus.SUBMITTED  # release the claim for a retry
+        await session.commit()
+        logger.info("scan %s rate limited fetching artifacts; will retry", scan.id)
+        return False
 
     # DNS snapshot (NS/MX/TXT/SPF/DMARC); `collect` never raises, but stay defensive.
     try:
@@ -180,7 +282,7 @@ async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
     ).scalar_one_or_none()
     if previous is not None:
         await compute_and_store_diff(session, previous, scan)
-    await session.flush()
+    await session.commit()
     return True
 
 
@@ -197,15 +299,19 @@ async def _load_artifacts(blob, scan: Scan) -> ScanArtifacts:
     )
 
 
-async def compute_and_store_diff(session, from_scan: Scan, to_scan: Scan) -> Diff:
-    """Diff two completed scans and persist a Diff row (idempotent per scan pair)."""
-    existing = (
+async def _find_diff(session, from_scan_id: int, to_scan_id: int) -> Diff | None:
+    return (
         await session.execute(
             select(Diff).where(
-                Diff.from_scan_id == from_scan.id, Diff.to_scan_id == to_scan.id
+                Diff.from_scan_id == from_scan_id, Diff.to_scan_id == to_scan_id
             )
         )
     ).scalar_one_or_none()
+
+
+async def compute_and_store_diff(session, from_scan: Scan, to_scan: Scan) -> Diff:
+    """Diff two completed scans and persist a Diff row (idempotent per scan pair)."""
+    existing = await _find_diff(session, from_scan.id, to_scan.id)
     if existing is not None:
         return existing
 
@@ -231,7 +337,16 @@ async def compute_and_store_diff(session, from_scan: Scan, to_scan: Scan) -> Dif
         screenshot_diff_key=diff_key,
     )
     session.add(diff)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError:
+        # Another worker inserted this pair between our lookup and our flush; the
+        # unique index on (from_scan_id, to_scan_id) is what makes that detectable.
+        await session.rollback()
+        concurrent = await _find_diff(session, from_scan.id, to_scan.id)
+        if concurrent is None:  # pragma: no cover — index absent on a legacy db
+            raise
+        return concurrent
     return diff
 
 
@@ -240,6 +355,18 @@ async def tick(session) -> dict:
     settings = get_settings()
     now = utcnow()
     summary = {"enqueued": 0, "submitted": 0, "finalized": 0, "pending": 0, "failed": 0}
+
+    # 0. Reap scans wedged mid-download by a crashed or restarted worker. They
+    #    would otherwise count as "in flight" forever and block step 1 for their
+    #    domain, silently ending monitoring for it.
+    wedged = (
+        await session.execute(select(Scan).where(Scan.status == ScanStatus.FETCHING))
+    ).scalars().all()
+    for scan in wedged:
+        if _timed_out(scan, settings):
+            await _fail(session, scan, "timed out downloading artifacts")
+            logger.warning("scan %s was stuck fetching; marked failed", scan.id)
+            summary["failed"] += 1
 
     # 1. Enqueue scheduled rescans for due domains without an in-flight scan.
     due_domains = (
@@ -252,20 +379,13 @@ async def tick(session) -> dict:
         )
     ).scalars().all()
     for domain in due_domains:
-        active_count = (
-            await session.execute(
-                select(func.count(Scan.id)).where(
-                    Scan.domain_id == domain.id, Scan.status.in_(_ACTIVE_STATUSES)
-                )
-            )
-        ).scalar_one()
-        if active_count:
+        if await has_active_scan(session, domain.id):
             continue
         await create_and_queue_scan(session, domain)
         interval = domain.interval_hours or settings.default_scan_interval_hours
         domain.next_scan_at = now + timedelta(hours=interval)
         summary["enqueued"] += 1
-    await session.flush()
+    await session.commit()
 
     # 2. Submit QUEUED scans.
     queued = (
@@ -275,6 +395,8 @@ async def tick(session) -> dict:
     ).scalars().all()
     for scan in queued:
         domain = await session.get(Domain, scan.domain_id)
+        if domain is None:  # orphan row from a database without FK enforcement
+            continue
         if await submit_scan(session, scan, domain):
             summary["submitted"] += 1
         elif scan.status == ScanStatus.FAILED:
@@ -288,6 +410,8 @@ async def tick(session) -> dict:
     ).scalars().all()
     for scan in inflight:
         domain = await session.get(Domain, scan.domain_id)
+        if domain is None:
+            continue
         done = await finalize_scan(session, scan, domain)
         if done and scan.status == ScanStatus.COMPLETED:
             summary["finalized"] += 1
@@ -309,6 +433,8 @@ async def run_scan_now(scan_id: int) -> None:
         if scan is None:
             return
         domain = await session.get(Domain, scan.domain_id)
+        if domain is None:
+            return
         if scan.status == ScanStatus.QUEUED:
             await submit_scan(session, scan, domain)
             await session.commit()
@@ -322,6 +448,8 @@ async def run_scan_now(scan_id: int) -> None:
             if scan is None or scan.status in (ScanStatus.COMPLETED, ScanStatus.FAILED):
                 return
             domain = await session.get(Domain, scan.domain_id)
+            if domain is None:
+                return
             await finalize_scan(session, scan, domain)
             await session.commit()
             if scan.status in (ScanStatus.COMPLETED, ScanStatus.FAILED):

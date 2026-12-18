@@ -20,7 +20,8 @@ whole thing — including diffs — without any Cloudflare credentials.
   scan **verdict** and detected technologies.
 - **Snapshot DNS** with every scan: **NS**, **MX**, and **TXT** records plus the
   parsed **SPF** and **DMARC** policies for the domain's zone.
-- **Re-scan** on demand and on a schedule (per-domain interval).
+- **Re-scan** on demand and on a schedule set by each domain's **severity**
+  tag: `high` daily, `medium` weekly, `low` monthly.
 - **Diff** every new scan against the previous one and surface what changed,
   scored by severity (`none → low → medium → high`).
 - **Visualize** it all in a polished React dashboard with a side-by-side diff view.
@@ -49,6 +50,25 @@ QUEUED ─submit─> SUBMITTED ─result ready─> FETCHING ─artifacts stored�
 A single **tick** (`POST /api/cron/tick`, also run by an in-process scheduler)
 submits due rescans and advances in-flight scans. On-demand scans additionally
 kick a background poll for snappy feedback while the instance is warm.
+
+### Scan schedule
+
+Each domain carries a **severity** tag that sets how often it is rescanned:
+
+| Severity | Rescanned | Interval |
+|---|---|---|
+| `high` | daily | 24 h |
+| `medium` (default) | weekly | 168 h |
+| `low` | monthly | 720 h (30 days) |
+
+Changing a domain's severity reschedules it from its last scan, so raising it
+takes effect right away. The cadence follows the tag: `interval_hours` is
+reported by the API but cannot be set directly. Domains created before severity
+tags were added are tagged from their old interval (up to 24 h → `high`, up to a
+week → `medium`, longer → `low`), so existing daily domains stay daily.
+
+A domain's severity is how much you care about it; it is separate from the
+severity a **diff** is scored with (below), which rates a detected change.
 
 ## Tech stack
 
@@ -112,10 +132,10 @@ make dev-frontend    # Vite on :5173, proxies /api -> :8080
 
 | Method & path | Description |
 |---|---|
-| `POST /api/domains` | Ingest a domain `{url, label?, interval_hours?, scan_now?}` |
-| `GET /api/domains` | List monitored domains (with last status + severity) |
+| `POST /api/domains` | Ingest a domain `{url, label?, severity?, scan_now?}` (`severity` defaults to `medium`) |
+| `GET /api/domains` | List monitored domains (with severity, last status + last change severity) |
 | `GET /api/domains/{id}` | Domain detail + scan history + latest diff |
-| `PATCH /api/domains/{id}` | Update label / interval / active |
+| `PATCH /api/domains/{id}` | Update label / severity / active |
 | `DELETE /api/domains/{id}` | Stop monitoring and delete |
 | `POST /api/domains/{id}/scan` | Trigger an on-demand scan (202) |
 | `GET /api/scans/{id}` | Scan status + parsed highlights |

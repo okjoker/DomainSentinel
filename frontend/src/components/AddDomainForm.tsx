@@ -2,12 +2,13 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { api } from "../api";
-import { ErrorState } from "../ui";
+import { api, type DomainSeverity } from "../api";
+import { DomainSeveritySelect, ErrorState } from "../ui";
 
 export default function AddDomainForm() {
   const [url, setUrl] = useState("");
   const [label, setLabel] = useState("");
+  const [severity, setSeverity] = useState<DomainSeverity>("medium");
   const [scanNow, setScanNow] = useState(true);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -17,6 +18,7 @@ export default function AddDomainForm() {
       api.addDomain({
         url,
         label: label || undefined,
+        severity,
         scan_now: scanNow,
       }),
     onSuccess: (domain) => {
@@ -54,15 +56,21 @@ export default function AddDomainForm() {
           {mutation.isPending ? "Adding…" : "Add domain"}
         </button>
       </div>
-      <label className="mt-3 flex items-center gap-2 text-sm text-slate-400">
-        <input
-          type="checkbox"
-          checked={scanNow}
-          onChange={(e) => setScanNow(e.target.checked)}
-          className="accent-sky-600"
-        />
-        Run an initial scan immediately
-      </label>
+      <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-3 text-sm text-slate-400">
+        <label className="flex items-center gap-2">
+          Severity
+          <DomainSeveritySelect className="w-auto" value={severity} onChange={setSeverity} />
+        </label>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={scanNow}
+            onChange={(e) => setScanNow(e.target.checked)}
+            className="accent-sky-600"
+          />
+          Run an initial scan immediately
+        </label>
+      </div>
       {mutation.isError && (
         <div className="mt-3">
           <ErrorState error={mutation.error} />
