@@ -15,6 +15,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     String,
     Text,
 )
@@ -92,6 +93,12 @@ class Scan(Base):
 
 class Diff(Base):
     __tablename__ = "diffs"
+    # One diff per ordered scan pair. Enforced in the database so that two
+    # workers finalizing the same scan concurrently cannot both insert one.
+    # Existing databases get this via _INDEX_MIGRATIONS in db.py.
+    __table_args__ = (
+        Index("ux_diffs_scan_pair", "from_scan_id", "to_scan_id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     domain_id: Mapped[int] = mapped_column(

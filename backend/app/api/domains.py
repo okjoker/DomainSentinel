@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import get_settings
 from ..db import get_session
-from ..models import Diff, Domain, Scan
+from ..models import Diff, Domain, Scan, utcnow
+from ..storage import get_blob_store
 from ..schemas import (
     DomainCreate,
     DomainDetail,
@@ -59,11 +62,16 @@ async def _domain_detail(session: AsyncSession, domain_id: int) -> DomainDetail:
 @router.post("", response_model=DomainDetail, status_code=201)
 async def create_domain(payload: DomainCreate, session: AsyncSession = Depends(get_session)):
     settings = get_settings()
+    interval = payload.interval_hours or settings.default_scan_interval_hours
     domain = Domain(
         url=_normalize_url(payload.url),
         label=payload.label,
-        interval_hours=payload.interval_hours or settings.default_scan_interval_hours,
+        interval_hours=interval,
         active=True,
+        # Schedule the first recurring scan up front. finalize_scan keeps this
+        # moving afterwards, but it must be set here or a domain added without
+        # an immediate scan (or whose first scan fails) is never scanned at all.
+        next_scan_at=utcnow() + timedelta(hours=interval),
     )
     session.add(domain)
     await session.flush()
@@ -123,8 +131,13 @@ async def update_domain(
     domain = await _get_domain_or_404(session, domain_id)
     if payload.label is not None:
         domain.label = payload.label
-    if payload.interval_hours is not None:
+    if payload.interval_hours is not None and payload.interval_hours != domain.interval_hours:
         domain.interval_hours = payload.interval_hours
+        # Re-base the next run, so shortening the interval takes effect now
+        # rather than after the previously scheduled (far future) time.
+        domain.next_scan_at = (domain.last_scan_at or utcnow()) + timedelta(
+            hours=payload.interval_hours
+        )
     if payload.active is not None:
         domain.active = payload.active
     await session.commit()
@@ -136,12 +149,20 @@ async def delete_domain(domain_id: int, session: AsyncSession = Depends(get_sess
     domain = await _get_domain_or_404(session, domain_id)
     await session.delete(domain)
     await session.commit()
+    # Rows cascade in the database; the artifacts they point at do not, and
+    # would otherwise accumulate in the blob store forever.
+    await get_blob_store().delete_prefix(f"domains/{domain_id}")
 
 
 @router.post("/{domain_id}/scan", response_model=DomainDetail, status_code=202)
 async def scan_domain(domain_id: int, session: AsyncSession = Depends(get_session)):
     domain = await _get_domain_or_404(session, domain_id)
-    scan = await scanner.create_and_queue_scan(session, domain)
-    await session.commit()
-    scanner.spawn_scan(scan.id)
+    # Idempotent while a scan is in flight: repeated clicks (or an impatient
+    # poller) must not queue a pile of duplicate scans against the same domain.
+    # Note this deliberately ignores `active` -- pausing stops *scheduled*
+    # scans, while this endpoint is an explicit manual override.
+    if not await scanner.has_active_scan(session, domain_id):
+        scan = await scanner.create_and_queue_scan(session, domain)
+        await session.commit()
+        scanner.spawn_scan(scan.id)
     return await _domain_detail(session, domain_id)

@@ -10,12 +10,23 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import shutil
 from functools import lru_cache
 from pathlib import Path
 
 from ..config import get_settings
 
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
+
+
+class BlobNotFound(LookupError):
+    """A key has no stored object.
+
+    Backend-neutral so callers do not have to know whether a local file or a GCS
+    object is missing -- which happens whenever the database outlives its blob
+    store (a restored dump, a wiped volume, a switched backend).
+    """
+
 
 
 class BlobStore(abc.ABC):
@@ -25,7 +36,7 @@ class BlobStore(abc.ABC):
 
     @abc.abstractmethod
     async def get(self, key: str) -> bytes:
-        """Return the stored bytes for ``key`` (raises if missing)."""
+        """Return the stored bytes for ``key`` (raises ``BlobNotFound`` if missing)."""
 
     @abc.abstractmethod
     async def exists(self, key: str) -> bool:
@@ -34,6 +45,10 @@ class BlobStore(abc.ABC):
     @abc.abstractmethod
     async def delete(self, key: str) -> None:
         ...
+
+    @abc.abstractmethod
+    async def delete_prefix(self, prefix: str) -> int:
+        """Delete every object under ``prefix``; returns how many were removed."""
 
 
 class LocalBlobStore(BlobStore):
@@ -58,7 +73,13 @@ class LocalBlobStore(BlobStore):
         return key
 
     async def get(self, key: str) -> bytes:
-        return await asyncio.to_thread(lambda: self._path(key).read_bytes())
+        def _read() -> bytes:
+            try:
+                return self._path(key).read_bytes()
+            except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as exc:
+                raise BlobNotFound(key) from exc
+
+        return await asyncio.to_thread(_read)
 
     async def exists(self, key: str) -> bool:
         return await asyncio.to_thread(lambda: self._path(key).exists())
@@ -70,6 +91,19 @@ class LocalBlobStore(BlobStore):
                 path.unlink()
 
         await asyncio.to_thread(_delete)
+
+    async def delete_prefix(self, prefix: str) -> int:
+        def _delete() -> int:
+            if not prefix.strip("/"):
+                return 0  # never let an empty prefix wipe the whole store
+            path = self._path(prefix)
+            if path == self.root or not path.is_dir():
+                return 0
+            removed = sum(1 for p in path.rglob("*") if p.is_file())
+            shutil.rmtree(path, ignore_errors=True)
+            return removed
+
+        return await asyncio.to_thread(_delete)
 
 
 class GCSBlobStore(BlobStore):
@@ -96,9 +130,15 @@ class GCSBlobStore(BlobStore):
         return key
 
     async def get(self, key: str) -> bytes:
-        return await asyncio.to_thread(
-            lambda: self._bucket.blob(self._name(key)).download_as_bytes()
-        )
+        def _download() -> bytes:
+            from google.cloud.exceptions import NotFound
+
+            try:
+                return self._bucket.blob(self._name(key)).download_as_bytes()
+            except NotFound as exc:
+                raise BlobNotFound(key) from exc
+
+        return await asyncio.to_thread(_download)
 
     async def exists(self, key: str) -> bool:
         return await asyncio.to_thread(lambda: self._bucket.blob(self._name(key)).exists())
@@ -110,6 +150,18 @@ class GCSBlobStore(BlobStore):
                 blob.delete()
 
         await asyncio.to_thread(_delete)
+
+    async def delete_prefix(self, prefix: str) -> int:
+        def _delete() -> int:
+            if not prefix.strip("/"):
+                return 0
+            removed = 0
+            for blob in self._client.list_blobs(self._bucket, prefix=self._name(prefix)):
+                blob.delete()
+                removed += 1
+            return removed
+
+        return await asyncio.to_thread(_delete)
 
 
 @lru_cache

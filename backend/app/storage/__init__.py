@@ -1,3 +1,9 @@
-from .blobs import BlobStore, GCSBlobStore, LocalBlobStore, get_blob_store
+from .blobs import BlobNotFound, BlobStore, GCSBlobStore, LocalBlobStore, get_blob_store
 
-__all__ = ["BlobStore", "GCSBlobStore", "LocalBlobStore", "get_blob_store"]
+__all__ = [
+    "BlobNotFound",
+    "BlobStore",
+    "GCSBlobStore",
+    "LocalBlobStore",
+    "get_blob_store",
+]

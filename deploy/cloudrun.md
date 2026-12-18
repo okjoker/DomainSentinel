@@ -27,56 +27,97 @@ gcloud storage buckets create gs://$BUCKET --location=$REGION --uniform-bucket-l
 ## 2. Cloud SQL (Postgres) — optional but recommended
 
 ```bash
+export INSTANCE_CONN=$PROJECT_ID:$REGION:domainsentinel-db
+
 gcloud sql instances create domainsentinel-db --database-version=POSTGRES_16 \
   --tier=db-f1-micro --region=$REGION
 gcloud sql databases create domainsentinel --instance=domainsentinel-db
-gcloud sql users create app --instance=domainsentinel-db --password=CHANGE_ME
-# Connection name looks like: PROJECT:REGION:domainsentinel-db
+
+# Generate a random password and hand it straight to Cloud SQL — it never
+# needs to be typed or embedded in a deploy command.
+export DB_PASSWORD=$(openssl rand -base64 24)
+gcloud sql users create app --instance=domainsentinel-db --password="$DB_PASSWORD"
 ```
 
-With the Cloud SQL connector attached to the service, use a Unix-socket URL:
+With the Cloud SQL connector attached to the service, the app connects over a
+Unix socket. Store the **whole connection URL** as a secret rather than
+passing it (and the password inside it) as a plaintext `--set-env-vars` value,
+which would otherwise be visible via `gcloud run services describe` and in
+Cloud Console to anyone with viewer access:
 
-```
-DATABASE_URL=postgresql+asyncpg://app:CHANGE_ME@/domainsentinel?host=/cloudsql/PROJECT:REGION:domainsentinel-db
+```bash
+printf 'postgresql+asyncpg://app:%s@/domainsentinel?host=/cloudsql/%s' \
+  "$DB_PASSWORD" "$INSTANCE_CONN" | gcloud secrets create ds-database-url --data-file=-
+unset DB_PASSWORD
 ```
 
 > Skipping Postgres? Leave `DATABASE_URL` on the SQLite default. Note the SQLite
 > file lives on the container's ephemeral disk and is **lost on each cold start**,
 > so Postgres is strongly recommended for anything beyond a demo.
 
-## 3. Store the Cloudflare token as a secret
+## 3. Store secrets (Cloudflare token, cron secret)
 
 ```bash
 echo -n "YOUR_CF_TOKEN" | gcloud secrets create cf-api-token --data-file=-
 echo -n "$(openssl rand -hex 16)" | gcloud secrets create ds-cron-secret --data-file=-
 ```
 
-## 4. Build & deploy
+## 4. Service account (least privilege)
+
+Don't run on the default compute service account — it's often over-permissioned
+project-wide. Create a dedicated one scoped to exactly what this service needs:
+
+```bash
+gcloud iam service-accounts create domainsentinel-run \
+  --display-name "DomainSentinel Cloud Run runtime"
+
+export RUNTIME_SA=domainsentinel-run@$PROJECT_ID.iam.gserviceaccount.com
+
+gcloud storage buckets add-iam-policy-binding gs://$BUCKET \
+  --member "serviceAccount:$RUNTIME_SA" --role roles/storage.objectAdmin
+
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member "serviceAccount:$RUNTIME_SA" --role roles/cloudsql.client
+
+# Let it read the three secrets created above.
+for s in cf-api-token ds-cron-secret ds-database-url; do
+  gcloud secrets add-iam-policy-binding $s \
+    --member "serviceAccount:$RUNTIME_SA" --role roles/secretmanager.secretAccessor
+done
+```
+
+## 5. Build & deploy
 
 ```bash
 gcloud run deploy domainsentinel \
   --source . \
   --region $REGION \
+  --service-account $RUNTIME_SA \
   --allow-unauthenticated \
   --min-instances=1 \
-  --add-cloudsql-instances PROJECT:REGION:domainsentinel-db \
+  --add-cloudsql-instances $INSTANCE_CONN \
   --set-env-vars "CF_ACCOUNT_ID=YOUR_ACCOUNT_ID" \
   --set-env-vars "BLOB_BACKEND=gcs,GCS_BUCKET=$BUCKET" \
-  --set-env-vars "DATABASE_URL=postgresql+asyncpg://app:CHANGE_ME@/domainsentinel?host=/cloudsql/PROJECT:REGION:domainsentinel-db" \
   --set-env-vars "SCHEDULER_ENABLED=false" \
-  --set-secrets "CF_API_TOKEN=cf-api-token:latest,CRON_SECRET=ds-cron-secret:latest"
+  --set-secrets "CF_API_TOKEN=cf-api-token:latest,CRON_SECRET=ds-cron-secret:latest,DATABASE_URL=ds-database-url:latest"
 ```
 
 Notes:
-- Grant the service's runtime service account `roles/storage.objectAdmin` on the
-  bucket and `roles/cloudsql.client`.
-- `--min-instances=1` keeps an instance warm so in-flight scan polling completes
-  promptly. With the external scheduler below you can also scale to zero.
+- `--min-instances=1` keeps an instance warm so in-flight scan polling (spawned
+  as a background asyncio task on the request's instance — see
+  `spawn_scan` in `backend/app/services/scanner.py`) completes promptly instead
+  of being killed mid-poll if Cloud Run scales the instance down. With the
+  external scheduler below you can drop this and scale to zero, but any scan
+  triggered by a request that arrives just before scale-down can be cut short.
 - `SCHEDULER_ENABLED=false` disables the in-process scheduler; Cloud Scheduler
   drives the tick instead (next step), which is the right model when Cloud Run
   may run multiple instances.
+- `--allow-unauthenticated` makes every API route public except `/api/cron/tick`
+  (protected by `CRON_SECRET`). If domains/scans data shouldn't be public, put
+  this behind [Identity-Aware Proxy](https://cloud.google.com/iap) or drop
+  `--allow-unauthenticated` and call it with an identity token instead.
 
-## 5. Cloud Scheduler → /api/cron/tick
+## 6. Cloud Scheduler → /api/cron/tick
 
 ```bash
 export URL=$(gcloud run services describe domainsentinel --region $REGION --format='value(status.url)')
@@ -94,7 +135,7 @@ The tick submits due rescans and advances any in-flight scans. Tune the cron
 schedule and per-domain `interval_hours` to taste (mind Cloudflare's URL Scanner
 rate limits).
 
-## 6. Verify
+## 7. Verify
 
 ```bash
 curl -s $URL/healthz

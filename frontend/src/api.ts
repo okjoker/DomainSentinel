@@ -167,7 +167,14 @@ export const api = {
       headers: jsonHeaders,
       body: JSON.stringify(body),
     }).then(handle<DomainDetail>),
-  deleteDomain: (id: number) => fetch(`/api/domains/${id}`, { method: "DELETE" }),
+  // 204 with no body, so this checks the status instead of parsing JSON --
+  // without it a failed delete still resolves and the UI navigates away.
+  deleteDomain: async (id: number) => {
+    const res = await fetch(`/api/domains/${id}`, { method: "DELETE" });
+    if (!res.ok) {
+      throw new Error((await res.text()) || `${res.status} ${res.statusText}`);
+    }
+  },
   scanDomain: (id: number) =>
     fetch(`/api/domains/${id}/scan`, { method: "POST" }).then(handle<DomainDetail>),
   listDiffs: (id: number) => fetch(`/api/domains/${id}/diffs`).then(handle<Diff[]>),
