@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 
 import { api } from "../api";
 import AddDomainForm from "../components/AddDomainForm";
-import { isInFlight, timeAgo } from "../format";
+import { isInFlight, scannerShortLabel, timeAgo } from "../format";
 import {
   DomainSeverityTag,
   EmptyState,
@@ -58,6 +58,12 @@ export default function Dashboard() {
                   <div className="truncate text-xs text-slate-500">{d.url}</div>
                 </div>
                 <div className="flex shrink-0 items-center gap-3 text-xs text-slate-400">
+                  <span className="hidden md:inline" title="Scanner">
+                    {scannerShortLabel(d.scanner)}
+                    {d.scanner === "cloudflare" && d.visibility === "public" && (
+                      <span className="text-amber-300"> · public</span>
+                    )}
+                  </span>
                   <span className="hidden sm:inline">{d.scan_count} scans</span>
                   <span className="hidden w-20 text-right sm:inline">
                     {timeAgo(d.last_scan_at)}

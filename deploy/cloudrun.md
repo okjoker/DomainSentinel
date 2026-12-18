@@ -62,6 +62,17 @@ echo -n "YOUR_CF_TOKEN" | gcloud secrets create cf-api-token --data-file=-
 echo -n "$(openssl rand -hex 16)" | gcloud secrets create ds-cron-secret --data-file=-
 ```
 
+Optional: to offer the Site-Shot or Google Threat Intelligence scanners, store
+their keys the same way, add them to the secret-access loop in step 4, and to
+`--set-secrets` in step 5 (`SITESHOT_API_KEY=ds-siteshot-key:latest`,
+`GTI_API_KEY=ds-gti-key:latest`). Without a key that scanner shows as *not
+configured* in the UI.
+
+```bash
+echo -n "YOUR_SITESHOT_KEY" | gcloud secrets create ds-siteshot-key --data-file=-
+echo -n "YOUR_GTI_KEY" | gcloud secrets create ds-gti-key --data-file=-
+```
+
 ## 4. Service account (least privilege)
 
 Don't run on the default compute service account — it's often over-permissioned

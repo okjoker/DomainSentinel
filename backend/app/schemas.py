@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -15,11 +16,24 @@ from .models import (
     Scan,
     severity_for_interval,
 )
+from .services import providers
+
+# Must match providers.SCANNERS (tests/test_scanners.py checks it).
+ScannerName = Literal["cloudflare", "siteshot", "gti"]
+Visibility = Literal["public", "private"]
 
 
 # --------------------------------------------------------------------- requests
 
 _SEVERITY_HELP = "Scan cadence: high = daily, medium = weekly, low = monthly"
+_SCANNER_HELP = (
+    "Scan provider: cloudflare (Cloudflare URL Scanner), siteshot (Site-Shot) or "
+    "gti (Google Threat Intelligence)"
+)
+_VISIBILITY_HELP = (
+    "Cloudflare only: public scans are listed in Cloudflare Radar's recent scans "
+    "and search; private scans are unlisted. Defaults to CF_VISIBILITY."
+)
 
 
 class DomainCreate(BaseModel):
@@ -30,6 +44,8 @@ class DomainCreate(BaseModel):
     url: str = Field(..., description="URL or hostname to monitor")
     label: str | None = None
     severity: DomainSeverity = Field(default=DEFAULT_DOMAIN_SEVERITY, description=_SEVERITY_HELP)
+    scanner: ScannerName = Field(default=providers.DEFAULT_SCANNER, description=_SCANNER_HELP)
+    visibility: Visibility | None = Field(default=None, description=_VISIBILITY_HELP)
     scan_now: bool = True
 
 
@@ -39,6 +55,8 @@ class DomainUpdate(BaseModel):
     label: str | None = None
     severity: DomainSeverity | None = Field(default=None, description=_SEVERITY_HELP)
     active: bool | None = None
+    scanner: ScannerName | None = Field(default=None, description=_SCANNER_HELP)
+    visibility: Visibility | None = Field(default=None, description=_VISIBILITY_HELP)
 
 
 # -------------------------------------------------------------------- responses
@@ -51,6 +69,10 @@ class DomainOut(BaseModel):
     active: bool
     severity: DomainSeverity
     interval_hours: float  # the severity's cadence (24 / 168 / 720)
+    scanner: str
+    # Effective visibility (the CF_VISIBILITY default when never chosen). Only
+    # scanners with supports_visibility (Cloudflare) act on it.
+    visibility: Visibility
     created_at: datetime
     last_scan_at: datetime | None
     next_scan_at: datetime | None
@@ -60,7 +82,14 @@ class ScanOut(BaseModel):
     id: int
     domain_id: int
     status: str
+    scanner: str = providers.DEFAULT_SCANNER
+    # The scanner's own reference: Cloudflare uuid, GTI analysis id or Site-Shot
+    # capture id (the field name predates multi-scanner support).
     cf_scan_id: str | None = None
+    # "public" | "private" as submitted; None for scanners without the option.
+    visibility: Visibility | None = None
+    # One-line scanner verdict, e.g. "3/90 engines flagged · GTI: malicious".
+    verdict_summary: str | None = None
     error: str | None = None
     created_at: datetime
     submitted_at: datetime | None = None
@@ -122,6 +151,8 @@ def domain_to_out(domain: Domain) -> DomainOut:
         active=domain.active,
         severity=severity,
         interval_hours=domain.interval_hours,
+        scanner=domain.scanner or providers.DEFAULT_SCANNER,
+        visibility=providers.effective_visibility(domain),
         created_at=domain.created_at,
         last_scan_at=domain.last_scan_at,
         next_scan_at=domain.next_scan_at,
@@ -129,11 +160,15 @@ def domain_to_out(domain: Domain) -> DomainOut:
 
 
 def scan_to_out(scan: Scan) -> ScanOut:
+    scanner_name = scan.scanner or providers.DEFAULT_SCANNER
     return ScanOut(
         id=scan.id,
         domain_id=scan.domain_id,
         status=scan.status.value,
+        scanner=scanner_name,
         cf_scan_id=scan.cf_scan_id,
+        visibility=scan.visibility if scan.visibility in ("public", "private") else None,
+        verdict_summary=providers.summarize(scanner_name, scan.result),
         error=scan.error,
         created_at=scan.created_at,
         submitted_at=scan.submitted_at,

@@ -89,7 +89,7 @@ def test_domain_still_scheduled_after_a_failed_first_scan(client, monkeypatch):
     """A domain whose first scan fails must still be retried later."""
     from app.services.cloudflare import FakeCloudflareClient
 
-    async def boom(self, url, resolutions):
+    async def boom(self, url, resolutions, **kwargs):
         raise RuntimeError("submit boom")
 
     monkeypatch.setattr(FakeCloudflareClient, "create_scan", boom)
@@ -163,10 +163,10 @@ async def test_concurrent_drivers_submit_a_scan_only_once():
     calls: list[str] = []
     original = cloudflare.FakeCloudflareClient.create_scan
 
-    async def counting_create(self, url, resolutions):
+    async def counting_create(self, url, resolutions, **kwargs):
         calls.append(url)
         await asyncio.sleep(0.02)  # widen the window a real network call has
-        return await original(self, url, resolutions)
+        return await original(self, url, resolutions, **kwargs)
 
     cloudflare.FakeCloudflareClient.create_scan = counting_create
     try:

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..config import get_settings
 from ..db import get_session
 from ..models import Diff, Domain, Scan, interval_for_severity, utcnow
 from ..storage import get_blob_store
@@ -20,9 +21,18 @@ from ..schemas import (
     domain_to_out,
     scan_to_out,
 )
-from ..services import scanner
+from ..services import providers, scanner
+from ..services.provider_base import ScannerUnavailable
 
 router = APIRouter(prefix="/api/domains", tags=["domains"])
+
+
+def _require_scanner(name: str) -> None:
+    """400 when the scanner has no credentials (e.g. GTI without GTI_API_KEY)."""
+    try:
+        providers.ensure_available(name)
+    except ScannerUnavailable as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 def _normalize_url(url: str) -> str:
@@ -60,6 +70,7 @@ async def _domain_detail(session: AsyncSession, domain_id: int) -> DomainDetail:
 
 @router.post("", response_model=DomainDetail, status_code=201)
 async def create_domain(payload: DomainCreate, session: AsyncSession = Depends(get_session)):
+    _require_scanner(payload.scanner)
     # Severity is the only input to the cadence; interval_hours is what the
     # scheduler reads, so it is always set from it.
     interval = interval_for_severity(payload.severity)
@@ -68,6 +79,9 @@ async def create_domain(payload: DomainCreate, session: AsyncSession = Depends(g
         label=payload.label,
         severity=payload.severity,
         interval_hours=interval,
+        scanner=payload.scanner,
+        # Stored explicitly, so a later change to CF_VISIBILITY does not flip it.
+        visibility=payload.visibility or get_settings().default_visibility,
         active=True,
         # Schedule the first recurring scan up front. finalize_scan keeps this
         # moving afterwards, but it must be set here or a domain added without
@@ -130,6 +144,10 @@ async def update_domain(
     domain_id: int, payload: DomainUpdate, session: AsyncSession = Depends(get_session)
 ):
     domain = await _get_domain_or_404(session, domain_id)
+    # Validated before anything changes. Re-saving the current scanner is
+    # allowed even if its key has since been removed.
+    if payload.scanner is not None and payload.scanner != domain.scanner:
+        _require_scanner(payload.scanner)
     if payload.label is not None:
         domain.label = payload.label
     if payload.severity is not None:
@@ -144,6 +162,12 @@ async def update_domain(
             domain.next_scan_at = (domain.last_scan_at or utcnow()) + timedelta(hours=interval)
     if payload.active is not None:
         domain.active = payload.active
+    # Scanner and visibility apply to every scan not yet submitted, including
+    # one already queued; a scan in flight finishes with what it started with.
+    if payload.scanner is not None:
+        domain.scanner = payload.scanner
+    if payload.visibility is not None:
+        domain.visibility = payload.visibility
     await session.commit()
     return await _domain_detail(session, domain_id)
 

@@ -4,6 +4,25 @@
 // detected change (Diff.severity / last_diff_severity).
 export type DomainSeverity = "high" | "medium" | "low";
 
+// Which provider scans a domain. Each scan records the one it ran with.
+export type ScannerName = "cloudflare" | "siteshot" | "gti";
+// Cloudflare only: public scans are listed in Cloudflare Radar; private = Unlisted.
+export type Visibility = "public" | "private";
+
+export interface ScannerInfo {
+  name: ScannerName;
+  label: string;
+  short_label: string;
+  description: string;
+  artifacts: string[];
+  // Env vars that enable it, e.g. ["GTI_API_KEY"].
+  credentials: string[];
+  supports_visibility: boolean;
+  note: string | null;
+  // real: live API · fake: synthetic (demo) · unconfigured: no credentials, can't be picked.
+  mode: "real" | "fake" | "unconfigured";
+}
+
 export interface DomainBase {
   id: number;
   url: string;
@@ -12,6 +31,9 @@ export interface DomainBase {
   severity: DomainSeverity;
   // Derived from severity: 24 (high), 168 (medium) or 720 (low).
   interval_hours: number;
+  scanner: ScannerName;
+  // Effective visibility; only acted on by scanners that support it (Cloudflare).
+  visibility: Visibility;
   created_at: string;
   last_scan_at: string | null;
   next_scan_at: string | null;
@@ -42,7 +64,13 @@ export interface Scan {
   id: number;
   domain_id: number;
   status: string;
+  scanner: ScannerName;
+  // The scanner's own reference (Cloudflare uuid, GTI analysis id, Site-Shot capture id).
   cf_scan_id: string | null;
+  // As submitted; null for scanners without a visibility option.
+  visibility: Visibility | null;
+  // One-line scanner verdict, e.g. "3/90 engines flagged · GTI: malicious (score 80)".
+  verdict_summary: string | null;
   error: string | null;
   created_at: string;
   submitted_at: string | null;
@@ -56,9 +84,13 @@ export interface Scan {
   has_har: boolean;
 }
 
+// Set on a dimension that was not compared, e.g. "scanner_changed".
+export type NotComparedReason = "scanner_changed";
+
 export interface DomDiff {
   available: boolean;
   changed: boolean;
+  reason?: NotComparedReason;
   similarity?: number;
   added_count?: number;
   removed_count?: number;
@@ -70,6 +102,7 @@ export interface DomDiff {
 export interface HarDiff {
   available: boolean;
   changed: boolean;
+  reason?: NotComparedReason;
   added_hosts?: string[];
   removed_hosts?: string[];
   added_requests?: string[];
@@ -82,6 +115,7 @@ export interface HarDiff {
 export interface ScreenshotDiff {
   available: boolean;
   changed: boolean;
+  reason?: NotComparedReason;
   similarity?: number;
   changed_ratio?: number;
   size_changed?: boolean;
@@ -92,6 +126,7 @@ export interface ScreenshotDiff {
 export interface ResultDiff {
   available: boolean;
   changed: boolean;
+  reason?: NotComparedReason;
   now_malicious?: boolean | null;
   verdict_change?: { from: boolean | null; to: boolean | null } | null;
   categories_added?: string[];
@@ -128,6 +163,9 @@ export interface DiffSummary {
   har: HarDiff;
   result: ResultDiff;
   dns: DnsDiff;
+  // Set when the two scans came from different scanners: only DNS was compared.
+  // Absent on diffs stored before scanner choice existed.
+  scanner_change?: { from: ScannerName; to: ScannerName } | null;
 }
 
 export interface Diff {
@@ -151,14 +189,36 @@ export interface AppInfo {
   version: string;
   fake_cloudflare: boolean;
   default_scan_interval_hours: number;
+  scanners: ScannerInfo[];
+  default_scanner: ScannerName;
+  default_visibility: Visibility;
+}
+
+// FastAPI errors are {"detail": "..."}; show the message rather than the JSON.
+function errorMessage(text: string): string {
+  try {
+    const detail = JSON.parse(text)?.detail;
+    if (typeof detail === "string") return detail;
+  } catch {
+    // not JSON: use the text as is
+  }
+  return text;
 }
 
 async function handle<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `${res.status} ${res.statusText}`);
+    throw new Error(errorMessage(text) || `${res.status} ${res.statusText}`);
   }
   return res.json() as Promise<T>;
+}
+
+export interface DomainSettings {
+  label?: string;
+  severity?: DomainSeverity;
+  active?: boolean;
+  scanner?: ScannerName;
+  visibility?: Visibility;
 }
 
 const jsonHeaders = { "Content-Type": "application/json" };
@@ -167,17 +227,16 @@ export const api = {
   info: () => fetch("/api/info").then(handle<AppInfo>),
   listDomains: () => fetch("/api/domains").then(handle<DomainSummary[]>),
   getDomain: (id: number) => fetch(`/api/domains/${id}`).then(handle<DomainDetail>),
-  // severity defaults to "medium" server-side; interval_hours is no longer accepted (422).
-  addDomain: (body: { url: string; label?: string; severity?: DomainSeverity; scan_now?: boolean }) =>
+  // severity defaults to "medium" and scanner to "cloudflare" server-side;
+  // interval_hours is no longer accepted (422).
+  addDomain: (body: { url: string; scan_now?: boolean } & Omit<DomainSettings, "active">) =>
     fetch("/api/domains", {
       method: "POST",
       headers: jsonHeaders,
       body: JSON.stringify(body),
     }).then(handle<DomainDetail>),
-  updateDomain: (
-    id: number,
-    body: { label?: string; severity?: DomainSeverity; active?: boolean },
-  ) =>
+  // A scanner without credentials is refused with a 400.
+  updateDomain: (id: number, body: DomainSettings) =>
     fetch(`/api/domains/${id}`, {
       method: "PATCH",
       headers: jsonHeaders,

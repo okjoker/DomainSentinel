@@ -9,6 +9,10 @@
 Each dimension contributes severity signals; the overall severity is the max
 (none < low < medium < high). All inputs are plain artifacts (dict/str/bytes) so
 the engine is pure and easily unit-tested.
+
+Scans from different scanners (Cloudflare / Site-Shot / GTI) are compared on DNS
+only: each scanner renders, fingerprints and judges a page its own way, so
+diffing their output would report the switch itself as a change.
 """
 
 from __future__ import annotations
@@ -33,6 +37,10 @@ class ScanArtifacts:
     har: dict | None = None
     screenshot: bytes | None = None
     dns: dict | None = None
+    scanner: str = "cloudflare"
+    # ``result`` normalized by its scanner (``parse_highlights`` fields). When
+    # unset, ``result`` is read as a Cloudflare result.
+    highlights: dict | None = None
 
 
 @dataclass
@@ -257,13 +265,19 @@ def diff_dns(old_dns: dict | None, new_dns: dict | None) -> dict:
 
 
 def diff_result(old_result: dict | None, new_result: dict | None) -> dict:
+    """Compare two Cloudflare result JSONs."""
     if old_result is None or new_result is None:
         # Matches the other dimensions: a missing artifact on either side is
         # "no comparison possible", never a change. Comparing against an empty
         # result otherwise reports every field as newly appearing.
         return {"available": False, "changed": False}
-    old = parse_highlights(old_result)
-    new = parse_highlights(new_result)
+    return diff_highlights(parse_highlights(old_result), parse_highlights(new_result))
+
+
+def diff_highlights(old: dict | None, new: dict | None) -> dict:
+    """Compare two normalized results (``parse_highlights`` fields, any scanner)."""
+    if old is None or new is None:
+        return {"available": False, "changed": False}
     tech_added = sorted(set(new["technologies"]) - set(old["technologies"]))
     tech_removed = sorted(set(old["technologies"]) - set(new["technologies"]))
     categories_added = sorted(set(new["categories"]) - set(old["categories"]))
@@ -324,12 +338,29 @@ _DNS_SIGNALS = {
 }
 
 
+def _highlights_of(artifacts: ScanArtifacts) -> dict | None:
+    if artifacts.highlights is not None:
+        return artifacts.highlights
+    return parse_highlights(artifacts.result) if artifacts.result is not None else None
+
+
+def _not_compared() -> dict:
+    return {"available": False, "changed": False, "reason": "scanner_changed"}
+
+
 def compute_diff(old: ScanArtifacts, new: ScanArtifacts) -> DiffOutcome:
-    dom = diff_dom(old.dom, new.dom)
-    har = diff_har(old.har, new.har)
-    shot_summary, shot_png = diff_screenshot(old.screenshot, new.screenshot)
-    result = diff_result(old.result, new.result)
     dns = diff_dns(old.dns, new.dns)
+    if old.scanner == new.scanner:
+        scanner_change = None
+        dom = diff_dom(old.dom, new.dom)
+        har = diff_har(old.har, new.har)
+        shot_summary, shot_png = diff_screenshot(old.screenshot, new.screenshot)
+        result = diff_highlights(_highlights_of(old), _highlights_of(new))
+    else:
+        # DNS is collected by us, not the scanner, so it stays comparable.
+        scanner_change = {"from": old.scanner, "to": new.scanner}
+        dom, har, shot_summary, result = (_not_compared() for _ in range(4))
+        shot_png = None
 
     signals: list[tuple[int, str]] = []
     if result.get("verdict_change") and result.get("now_malicious"):
@@ -366,6 +397,7 @@ def compute_diff(old: ScanArtifacts, new: ScanArtifacts) -> DiffOutcome:
         "har": har,
         "result": result,
         "dns": dns,
+        "scanner_change": scanner_change,
     }
     return DiffOutcome(
         changed=rank > 0,

@@ -1,17 +1,31 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { api, type DomainSeverity } from "../api";
-import { DomainSeveritySelect, ErrorState } from "../ui";
+import { api, type DomainSeverity, type ScannerName, type Visibility } from "../api";
+import {
+  DomainSeveritySelect,
+  ErrorState,
+  ScannerHint,
+  ScannerSelect,
+  VisibilityToggle,
+} from "../ui";
 
 export default function AddDomainForm() {
   const [url, setUrl] = useState("");
   const [label, setLabel] = useState("");
   const [severity, setSeverity] = useState<DomainSeverity>("medium");
+  const [scanner, setScanner] = useState<ScannerName>("cloudflare");
+  // null until picked: follows the server default (CF_VISIBILITY).
+  const [visibility, setVisibility] = useState<Visibility | null>(null);
   const [scanNow, setScanNow] = useState(true);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+
+  const { data: info } = useQuery({ queryKey: ["info"], queryFn: api.info });
+  const scannerInfo = info?.scanners.find((s) => s.name === scanner);
+  const supportsVisibility = scannerInfo?.supports_visibility ?? scanner === "cloudflare";
+  const effectiveVisibility = visibility ?? info?.default_visibility ?? "private";
 
   const mutation = useMutation({
     mutationFn: () =>
@@ -19,6 +33,8 @@ export default function AddDomainForm() {
         url,
         label: label || undefined,
         severity,
+        scanner,
+        visibility: supportsVisibility ? effectiveVisibility : undefined,
         scan_now: scanNow,
       }),
     onSuccess: (domain) => {
@@ -62,6 +78,21 @@ export default function AddDomainForm() {
           <DomainSeveritySelect className="w-auto" value={severity} onChange={setSeverity} />
         </label>
         <label className="flex items-center gap-2">
+          Scanner
+          <ScannerSelect
+            className="w-auto"
+            value={scanner}
+            scanners={info?.scanners}
+            onChange={setScanner}
+          />
+        </label>
+        {supportsVisibility && (
+          <div className="flex items-center gap-2">
+            Visibility
+            <VisibilityToggle value={effectiveVisibility} onChange={setVisibility} />
+          </div>
+        )}
+        <label className="flex items-center gap-2">
           <input
             type="checkbox"
             checked={scanNow}
@@ -70,6 +101,9 @@ export default function AddDomainForm() {
           />
           Run an initial scan immediately
         </label>
+      </div>
+      <div className="mt-2">
+        <ScannerHint info={scannerInfo} visibility={effectiveVisibility} />
       </div>
       {mutation.isError && (
         <div className="mt-3">

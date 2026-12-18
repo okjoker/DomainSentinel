@@ -8,35 +8,48 @@ Workflow (https://developers.cloudflare.com/radar/investigate/url-scanner/):
   5. GET    /accounts/{account_id}/urlscanner/v2/dom/{id}
 
 ``FakeCloudflareClient`` implements the same surface using synthetic artifacts so
-the app runs with no credentials (local dev, demos, tests).
+the app runs with no credentials (local dev, demos, tests). ``CloudflareProvider``
+adapts either client to the provider interface in ``provider_base``.
+
+Visibility is per scan: "Public" scans are listed in Cloudflare Radar's recent
+scans and search; "Unlisted" scans are reachable only by their uuid. Cloudflare
+also unlists a scan on its own if it fails or looks like it contains PII.
 """
 
 from __future__ import annotations
 
 import uuid as uuidlib
-from functools import lru_cache
 from typing import Protocol
 
 import httpx
 
-from ..config import get_settings
 from . import synthetic
+from .provider_base import (  # ScanNotReady is re-exported for existing importers
+    Capture,
+    ScannerError,
+    ScannerInfo,
+    ScannerRateLimited,
+    ScanNotReady,
+    ScanRequest,
+)
 
 
-class CloudflareError(RuntimeError):
+class CloudflareError(ScannerError):
     """Unexpected error talking to the Cloudflare API."""
 
 
-class ScanNotReady(Exception):
-    """Raised when a scan result is requested before it is ready (HTTP 404)."""
-
-
-class CloudflareRateLimited(Exception):
+class CloudflareRateLimited(ScannerRateLimited):
     """Raised on HTTP 429 from Cloudflare so the caller can retry later."""
 
 
+# Domain visibility -> Cloudflare's visibility value.
+_VISIBILITY = {"public": "Public", "private": "Unlisted"}
+
+
 class CloudflareScanner(Protocol):
-    async def create_scan(self, url: str, screenshot_resolutions: list[str]) -> str: ...
+    async def create_scan(
+        self, url: str, screenshot_resolutions: list[str], visibility: str | None = None
+    ) -> str: ...
     async def get_result(self, scan_id: str) -> dict: ...
     async def get_screenshot(self, scan_id: str, resolution: str = "desktop") -> bytes | None: ...
     async def get_har(self, scan_id: str) -> dict | None: ...
@@ -79,8 +92,11 @@ class CloudflareClient:
             timeout=timeout,
         )
 
-    async def create_scan(self, url: str, screenshot_resolutions: list[str]) -> str:
-        payload: dict = {"url": url, "visibility": self._visibility}
+    async def create_scan(
+        self, url: str, screenshot_resolutions: list[str], visibility: str | None = None
+    ) -> str:
+        """Submit a scan. ``visibility`` is "Public" or "Unlisted" (client default if None)."""
+        payload: dict = {"url": url, "visibility": visibility or self._visibility}
         if screenshot_resolutions:
             payload["screenshotsResolutions"] = screenshot_resolutions
         resp = await self._client.post("/scan", json=payload)
@@ -158,7 +174,9 @@ class FakeCloudflareClient:
     def __init__(self) -> None:
         self._urls: dict[str, str] = {}
 
-    async def create_scan(self, url: str, screenshot_resolutions: list[str]) -> str:
+    async def create_scan(
+        self, url: str, screenshot_resolutions: list[str], visibility: str | None = None
+    ) -> str:
         scan_id = uuidlib.uuid4().hex
         # The client is a cached singleton, so drop the oldest entries instead of
         # growing without bound on a long-running demo instance.
@@ -186,14 +204,57 @@ class FakeCloudflareClient:
         return None
 
 
-@lru_cache
-def get_cf_client() -> CloudflareScanner:
-    settings = get_settings()
-    if settings.use_fake_cloudflare:
-        return FakeCloudflareClient()
-    return CloudflareClient(
-        api_token=settings.cf_api_token,
-        account_id=settings.cf_account_id,
-        api_base=settings.cf_api_base,
-        visibility=settings.cf_visibility,
+class CloudflareProvider:
+    """Cloudflare URL Scanner v2 as a scan provider (see ``provider_base``)."""
+
+    info = ScannerInfo(
+        name="cloudflare",
+        label="Cloudflare URL Scanner",
+        short_label="Cloudflare",
+        description=(
+            "Screenshot, rendered DOM, full network log (HAR), threat verdict and "
+            "detected technologies."
+        ),
+        artifacts=("screenshot", "dom", "har", "verdict"),
+        credentials=("CF_API_TOKEN", "CF_ACCOUNT_ID"),
+        supports_visibility=True,
+        note="Public scans are listed in Cloudflare Radar's recent scans and search.",
     )
+
+    def __init__(self, client: CloudflareScanner) -> None:
+        self.client = client
+
+    async def submit(self, request: ScanRequest) -> str:
+        return await self.client.create_scan(
+            request.url,
+            list(request.screenshot_resolutions),
+            visibility=_VISIBILITY.get(request.visibility or ""),
+        )
+
+    async def poll(self, ref: str) -> dict:
+        return await self.client.get_result(ref)  # raises ScanNotReady until ready
+
+    async def collect(self, ref: str, request: ScanRequest, polled: dict) -> Capture:
+        # Artifacts are best-effort. Cloudflare can legitimately error on one of
+        # them -- e.g. DOM 400 when none was captured for a page -- and a single
+        # missing artifact must not fail an otherwise-good scan. Each is fetched
+        # independently; the result JSON (``polled``) is already in hand.
+        capture = Capture(result=polled)
+        fetchers = (
+            ("screenshot", lambda: self.client.get_screenshot(ref, request.resolution)),
+            ("dom", lambda: self.client.get_dom(ref)),
+            ("har", lambda: self.client.get_har(ref)),
+        )
+        for name, fetch in fetchers:
+            try:
+                setattr(capture, name, await fetch())
+            except ScannerRateLimited:
+                capture.rate_limited = True
+            except Exception as exc:  # noqa: BLE001 — optional artifact
+                capture.errors.append(f"{name}: {exc}")
+        return capture
+
+
+def summarize(result: dict | None) -> str | None:
+    """One-line verdict for the scan list. Cloudflare's own fields already cover it."""
+    return None

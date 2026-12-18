@@ -1,11 +1,13 @@
-import type { DomainSeverity } from "./api";
+import type { DomainSeverity, ScannerInfo, ScannerName, Visibility } from "./api";
 import {
   DOMAIN_SEVERITY_DOTS,
   DOMAIN_SEVERITY_OPTIONS,
+  SCANNER_LABELS,
   SEVERITY_STYLES,
   SIGNAL_LABELS,
   STATUS_STYLES,
   scanCadence,
+  scannerShortLabel,
 } from "./format";
 
 export function Badge({
@@ -87,6 +89,143 @@ export function DomainSeveritySelect({
         </option>
       ))}
     </select>
+  );
+}
+
+// Scanner picker. Scanners without credentials can't be picked (the API would
+// refuse them); synthetic ones are marked. Until /api/info loads it falls back
+// to the static labels.
+export function ScannerSelect({
+  value,
+  onChange,
+  scanners,
+  disabled,
+  className = "",
+}: {
+  value: ScannerName;
+  onChange: (scanner: ScannerName) => void;
+  scanners?: ScannerInfo[];
+  disabled?: boolean;
+  className?: string;
+}) {
+  const options =
+    scanners ??
+    (Object.keys(SCANNER_LABELS) as ScannerName[]).map((name) => ({
+      name,
+      label: SCANNER_LABELS[name].label,
+      mode: "real" as const,
+    }));
+  return (
+    <select
+      aria-label="Scanner"
+      className={`input disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+      value={value}
+      disabled={disabled}
+      onChange={(e) => onChange(e.target.value as ScannerName)}
+    >
+      {options.map((s) => (
+        <option key={s.name} value={s.name} disabled={s.mode === "unconfigured" && s.name !== value}>
+          {s.label}
+          {s.mode === "fake" ? " (demo)" : s.mode === "unconfigured" ? " (not configured)" : ""}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+const VISIBILITY_OPTIONS: { value: Visibility; label: string; title: string }[] = [
+  { value: "private", label: "Private", title: "Unlisted: only reachable by its scan ID" },
+  {
+    value: "public",
+    label: "Public",
+    title: "Listed in Cloudflare Radar's recent scans and search",
+  },
+];
+
+// Public / private switch for scanners that support it (Cloudflare).
+export function VisibilityToggle({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: Visibility;
+  onChange: (visibility: Visibility) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label="Scan visibility"
+      className="inline-flex shrink-0 rounded-lg border border-ink-600 bg-ink-950 p-0.5"
+    >
+      {VISIBILITY_OPTIONS.map((o) => {
+        const selected = value === o.value;
+        const tone = o.value === "public" ? "bg-amber-900/60 text-amber-200" : "bg-ink-700 text-white";
+        return (
+          <button
+            key={o.value}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            aria-label={o.label}
+            title={o.title}
+            disabled={disabled}
+            onClick={() => !selected && onChange(o.value)}
+            className={`rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+              selected ? tone : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// What the chosen scanner captures, and anything the user must know before
+// using it (GTI shares submissions; public Cloudflare scans are listed).
+export function ScannerHint({
+  info,
+  visibility,
+}: {
+  info?: ScannerInfo;
+  visibility?: Visibility;
+}) {
+  if (!info) return null;
+  const showNote = info.note && (!info.supports_visibility || visibility === "public");
+  return (
+    <div className="space-y-1 text-xs">
+      <p className="text-slate-500">{info.description}</p>
+      {info.mode === "unconfigured" && (
+        <p className="text-amber-300">
+          Not configured: set {info.credentials.join(" and ")} to use it.
+        </p>
+      )}
+      {showNote && <p className="text-amber-300">⚠ {info.note}</p>}
+    </div>
+  );
+}
+
+// Which scanner produced a scan, and whether it was published.
+export function ScannerTag({
+  scanner,
+  visibility,
+}: {
+  scanner: string;
+  visibility?: Visibility | null;
+}) {
+  const isPublic = visibility === "public";
+  return (
+    <span
+      title={`Scanned with ${SCANNER_LABELS[scanner as ScannerName]?.label ?? scanner}${
+        isPublic ? " (public scan)" : ""
+      }`}
+      className="inline-flex shrink-0 items-center gap-1 rounded border border-ink-600 px-1.5 py-0.5 text-xs text-slate-400"
+    >
+      {scannerShortLabel(scanner)}
+      {isPublic && <span className="text-amber-300">· public</span>}
+    </span>
   );
 }
 

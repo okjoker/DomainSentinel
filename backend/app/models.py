@@ -64,8 +64,8 @@ def severity_for_interval(hours: float | None) -> str:
 
 
 class ScanStatus(str, enum.Enum):
-    QUEUED = "QUEUED"          # created, not yet submitted to Cloudflare
-    SUBMITTED = "SUBMITTED"    # submitted, awaiting result (CF returns 404 until ready)
+    QUEUED = "QUEUED"          # created, not yet submitted to its scanner
+    SUBMITTED = "SUBMITTED"    # submitted, awaiting the scanner's result
     FETCHING = "FETCHING"      # result ready, downloading artifacts
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
@@ -91,6 +91,16 @@ class Domain(Base):
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     next_scan_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
 
+    # Which scan provider scans this domain: cloudflare | siteshot | gti
+    # (see services/providers.py). Changes apply to scans not yet submitted.
+    scanner: Mapped[str] = mapped_column(
+        String(32), default="cloudflare", server_default="cloudflare"
+    )
+    # "public" | "private", for scanners that support it (Cloudflare: Public vs
+    # Unlisted). NULL on domains created before this existed: they follow the
+    # CF_VISIBILITY default, which is what they were scanned with until now.
+    visibility: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
     scans: Mapped[list["Scan"]] = relationship(
         back_populates="domain",
         cascade="all, delete-orphan",
@@ -108,14 +118,23 @@ class Scan(Base):
     status: Mapped[ScanStatus] = mapped_column(
         SAEnum(ScanStatus), default=ScanStatus.QUEUED, index=True
     )
-    cf_scan_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # The scanner this scan ran with, fixed once it is submitted (until then it
+    # follows the domain's setting).
+    scanner: Mapped[str] = mapped_column(
+        String(32), default="cloudflare", server_default="cloudflare"
+    )
+    # The provider's scan reference: Cloudflare scan uuid, GTI analysis id or
+    # Site-Shot capture id. The column name predates multi-scanner support.
+    cf_scan_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # "public" | "private" as submitted, for scanners with a visibility option.
+    visibility: Mapped[str | None] = mapped_column(String(16), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
-    # Parsed highlights from the Cloudflare result JSON (full JSON kept in `result`).
+    # Highlights parsed from the scanner's result JSON (full JSON kept in `result`).
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     final_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     page_title: Mapped[str | None] = mapped_column(String(1024), nullable=True)

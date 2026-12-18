@@ -16,6 +16,7 @@ from .api import cron, diffs, domains, scans
 from .config import get_settings
 from .db import init_db
 from .scheduler import shutdown_scheduler, start_scheduler
+from .services import providers
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
@@ -37,14 +38,16 @@ async def lifespan(app: FastAPI):
     await init_db()
     start_scheduler()
     logger.info(
-        "DomainSentinel %s started (fake_cloudflare=%s)",
+        "DomainSentinel %s started (fake_cloudflare=%s, scanners: %s)",
         __version__,
         get_settings().use_fake_cloudflare,
+        ", ".join(f"{s['name']}={s['mode']}" for s in providers.scanner_catalog()),
     )
     try:
         yield
     finally:
         shutdown_scheduler()
+        await providers.aclose_providers()
 
 
 def create_app() -> FastAPI:
@@ -78,6 +81,10 @@ def create_app() -> FastAPI:
             "version": __version__,
             "fake_cloudflare": settings.use_fake_cloudflare,
             "default_scan_interval_hours": settings.default_scan_interval_hours,
+            # Scanner picker: each scanner's capabilities and real/fake/unconfigured mode.
+            "scanners": providers.scanner_catalog(),
+            "default_scanner": providers.DEFAULT_SCANNER,
+            "default_visibility": settings.default_visibility,
         }
 
     static_dir = _resolve_static_dir(settings)
