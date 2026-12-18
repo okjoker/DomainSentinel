@@ -1,11 +1,13 @@
 """Scan lifecycle: QUEUED -> SUBMITTED -> FETCHING -> COMPLETED | FAILED.
 
-Cloudflare scanning is asynchronous, so a scan is advanced across several steps:
-``submit_scan`` POSTs to Cloudflare; ``finalize_scan`` polls the result and, once
-ready, downloads + stores artifacts and computes a diff against the previous
-completed scan. ``tick`` is the idempotent driver used by both the in-process
-scheduler and ``POST /api/cron/tick``; ``run_scan_now`` is the snappy
-fire-and-forget path used for on-demand scans while the instance is warm.
+Each scan runs on its domain's scanner (Cloudflare, Site-Shot or GTI; see
+``providers``). Scanning is asynchronous, so a scan is advanced across several
+steps: ``submit_scan`` hands it to the provider; ``finalize_scan`` polls the
+provider and, once ready, collects + stores the result and artifacts and
+computes a diff against the previous completed scan. ``tick`` is the idempotent
+driver used by both the in-process scheduler and ``POST /api/cron/tick``;
+``run_scan_now`` is the snappy fire-and-forget path used for on-demand scans
+while the instance is warm.
 
 Both drivers can be live at once (the scheduler is enabled by default *and*
 on-demand scans spawn their own task), so every status transition is claimed
@@ -30,9 +32,9 @@ from ..config import get_settings
 from ..db import SessionLocal
 from ..models import Diff, Domain, Scan, ScanStatus, utcnow
 from ..storage import get_blob_store
-from . import dns_records
-from .cloudflare import CloudflareRateLimited, ScanNotReady, get_cf_client
-from .differ import ScanArtifacts, compute_diff, parse_highlights
+from . import dns_records, providers
+from .differ import ScanArtifacts, compute_diff
+from .provider_base import ScannerRateLimited, ScannerUnavailable, ScanNotReady, ScanRequest
 
 logger = logging.getLogger("domainsentinel.scanner")
 
@@ -56,7 +58,12 @@ def _blob_key(domain_id: int, scan_id: int, name: str) -> str:
 
 
 async def create_and_queue_scan(session, domain: Domain) -> Scan:
-    scan = Scan(domain_id=domain.id, status=ScanStatus.QUEUED)
+    # Provisional: submit_scan re-reads the domain's scanner when it sends it.
+    scan = Scan(
+        domain_id=domain.id,
+        status=ScanStatus.QUEUED,
+        scanner=domain.scanner or providers.DEFAULT_SCANNER,
+    )
     session.add(scan)
     await session.flush()
     return scan
@@ -105,7 +112,7 @@ async def _claim(session, scan: Scan, expected: ScanStatus, new: ScanStatus) -> 
 
     Returns False when another worker got there first. The scheduler tick and
     the on-demand background task both drive the same rows; without this claim a
-    single scan row is submitted to Cloudflare twice (double quota, and the
+    single scan row is submitted to its scanner twice (double quota, and the
     second ``cf_scan_id`` orphans the first).
     """
     result = await session.execute(
@@ -119,22 +126,43 @@ async def _claim(session, scan: Scan, expected: ScanStatus, new: ScanStatus) -> 
     return (result.rowcount or 0) == 1
 
 
+def _scan_request(scan: Scan, domain: Domain) -> ScanRequest:
+    return ScanRequest(
+        url=domain.url,
+        visibility=scan.visibility,
+        screenshot_resolutions=tuple(get_settings().screenshot_resolution_list),
+    )
+
+
 async def submit_scan(session, scan: Scan, domain: Domain) -> bool:
     """QUEUED -> SUBMITTED. Returns True if submitted, False if it should be retried."""
     settings = get_settings()
-    cf = get_cf_client()
 
     # Claimed before the network call so a concurrent driver cannot submit the
-    # same scan. ``submitted_at`` stays unset until Cloudflare accepts it, which
+    # same scan. ``submitted_at`` stays unset until the scanner accepts it, which
     # keeps the timeout measured from creation while we are still retrying.
     if not await _claim(session, scan, ScanStatus.QUEUED, ScanStatus.SUBMITTED):
         return False
 
+    # The domain's settings as of now: switching scanner or turning a domain
+    # private applies to a scan that is still queued, not just to later ones.
+    scan.scanner = domain.scanner or providers.DEFAULT_SCANNER
     try:
-        cf_scan_id = await cf.create_scan(domain.url, settings.screenshot_resolution_list)
-    except CloudflareRateLimited:
+        provider = providers.get_provider(scan.scanner)
+    except ScannerUnavailable as exc:
+        await _fail(session, scan, str(exc))
+        logger.warning("scan %s not submitted: %s", scan.id, exc)
+        return False
+    label = provider.info.label
+    scan.visibility = (
+        providers.effective_visibility(domain) if provider.info.supports_visibility else None
+    )
+
+    try:
+        ref = await provider.submit(_scan_request(scan, domain))
+    except ScannerRateLimited:
         if _timed_out(scan, settings):
-            await _fail(session, scan, "rate limited by Cloudflare; gave up submitting")
+            await _fail(session, scan, f"rate limited by {label}; gave up submitting")
             logger.warning("scan %s abandoned after repeated rate limits", scan.id)
             return False
         scan.status = ScanStatus.QUEUED  # release the claim so a later tick retries
@@ -146,101 +174,118 @@ async def submit_scan(session, scan: Scan, domain: Domain) -> bool:
         logger.warning("scan %s submit failed: %s", scan.id, exc)
         return False
 
-    scan.cf_scan_id = cf_scan_id
+    scan.cf_scan_id = ref
     scan.submitted_at = utcnow()
     await session.commit()
     return True
 
 
+def _clip(value, length: int) -> str | None:
+    """A text field cut to its column size (Postgres enforces VARCHAR lengths)."""
+    return value[:length] if isinstance(value, str) and value else None
+
+
+async def _store(blob, key: str, data: bytes, content_type: str, errors: list[str]) -> bool:
+    try:
+        await blob.put(key, data, content_type)
+        return True
+    except Exception as exc:  # noqa: BLE001 — an artifact we could not keep is a soft loss
+        errors.append(f"{key.rsplit('/', 1)[-1]}: {exc}")
+        return False
+
+
 async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
     """SUBMITTED/FETCHING -> COMPLETED. Returns True when the scan reaches a terminal state."""
     settings = get_settings()
-    cf = get_cf_client()
     blob = get_blob_store()
 
+    try:
+        provider = providers.get_provider(scan.scanner or providers.DEFAULT_SCANNER)
+    except ScannerUnavailable as exc:  # e.g. its API key was removed mid-scan
+        await _fail(session, scan, str(exc))
+        return True
+    label = provider.info.label
+
     if not scan.cf_scan_id:
-        # Claimed for submission, but Cloudflare has not handed back an id yet --
+        # Claimed for submission, but the scanner has not handed back an id yet --
         # or the worker died between the claim and the response. There is nothing
         # to poll; leave it for the submitter, bounded by the usual timeout.
         if _timed_out(scan, settings):
-            await _fail(session, scan, "no Cloudflare scan id after submission")
+            await _fail(session, scan, f"no {label} scan id after submission")
             return True
         return False
 
     try:
-        result = await cf.get_result(scan.cf_scan_id)
+        polled = await provider.poll(scan.cf_scan_id)
     except ScanNotReady:
         if _timed_out(scan, settings):
-            await _fail(session, scan, "timed out waiting for Cloudflare result")
+            await _fail(session, scan, f"timed out waiting for {label} result")
             return True
         return False
-    except CloudflareRateLimited:
+    except ScannerRateLimited:
         # Transient, but still bounded: an in-flight scan blocks its domain.
         if _timed_out(scan, settings):
-            await _fail(session, scan, "rate limited by Cloudflare; gave up polling")
+            await _fail(session, scan, f"rate limited by {label}; gave up polling")
             return True
         return False
     except Exception as exc:  # noqa: BLE001
         await _fail(session, scan, f"result fetch failed: {exc}")
         return True
 
-    # Claim the download step so only one worker stores artifacts and computes
-    # the diff. A loser reports whether the winner already reached a terminal state.
+    # Claim the collect step so only one worker fetches results (for Site-Shot,
+    # runs the billed capture), stores artifacts and computes the diff. A loser
+    # reports whether the winner already reached a terminal state.
     if not await _claim(session, scan, ScanStatus.SUBMITTED, ScanStatus.FETCHING):
         return scan.status in (ScanStatus.COMPLETED, ScanStatus.FAILED)
 
-    # Artifacts (screenshot/DOM/HAR) are best-effort. Cloudflare can legitimately
-    # return an error for an individual artifact — e.g. DOM 400 when none was
-    # captured for a page — and a single missing artifact must not fail an
-    # otherwise-good scan. We fetch each independently and complete the scan as
-    # long as the result JSON (already in hand) is present; soft failures are
-    # logged for visibility but do not flip the scan to FAILED.
-    #
-    # Rate limiting is the exception: that is a "come back later", not a missing
+    try:
+        capture = await provider.collect(scan.cf_scan_id, _scan_request(scan, domain), polled)
+    except (ScanNotReady, ScannerRateLimited) as exc:
+        # "Come back later", e.g. GTI's report not indexed yet or Site-Shot out
+        # of free workers: hand the claim back for a retry, still bounded.
+        if _timed_out(scan, settings):
+            if isinstance(exc, ScannerRateLimited):
+                message = f"rate limited by {label}; gave up collecting results"
+            else:
+                message = f"timed out waiting for {label} results"
+            await _fail(session, scan, message)
+            return True
+        scan.status = ScanStatus.SUBMITTED
+        await session.commit()
+        return False
+    except Exception as exc:  # noqa: BLE001
+        await _fail(session, scan, f"collect failed: {exc}")
+        logger.warning("scan %s collect failed: %s", scan.id, exc)
+        return True
+
+    # Rate limiting on an optional artifact is a "come back later", not a missing
     # artifact, so the scan is handed back for a retry rather than completed with
-    # a permanent hole in its snapshot.
-    soft_errors: list[str] = []
-    rate_limited = False
-
-    try:
-        resolution = settings.screenshot_resolution_list[0]
-        png = await cf.get_screenshot(scan.cf_scan_id, resolution)
-        if png:
-            key = _blob_key(domain.id, scan.id, "screenshot.png")
-            await blob.put(key, png, "image/png")
-            scan.screenshot_key = key
-    except CloudflareRateLimited:
-        rate_limited = True
-    except Exception as exc:  # noqa: BLE001
-        soft_errors.append(f"screenshot: {exc}")
-
-    try:
-        dom = await cf.get_dom(scan.cf_scan_id)
-        if dom is not None:
-            key = _blob_key(domain.id, scan.id, "dom.html")
-            await blob.put(key, dom.encode("utf-8"), "text/html")
-            scan.dom_key = key
-    except CloudflareRateLimited:
-        rate_limited = True
-    except Exception as exc:  # noqa: BLE001
-        soft_errors.append(f"dom: {exc}")
-
-    try:
-        har = await cf.get_har(scan.cf_scan_id)
-        if har is not None:
-            key = _blob_key(domain.id, scan.id, "har.json")
-            await blob.put(key, json.dumps(har).encode("utf-8"), "application/json")
-            scan.har_key = key
-    except CloudflareRateLimited:
-        rate_limited = True
-    except Exception as exc:  # noqa: BLE001
-        soft_errors.append(f"har: {exc}")
-
-    if rate_limited and not _timed_out(scan, settings):
+    # a permanent hole in its snapshot -- until the timeout, after which it
+    # completes with what it has.
+    if capture.rate_limited and not _timed_out(scan, settings):
         scan.status = ScanStatus.SUBMITTED  # release the claim for a retry
         await session.commit()
         logger.info("scan %s rate limited fetching artifacts; will retry", scan.id)
         return False
+
+    # Artifacts are best-effort: the scan completes as long as the result is in
+    # hand; soft failures are logged for visibility but do not fail the scan.
+    soft_errors = list(capture.errors)
+    if capture.rate_limited:
+        soft_errors.append("some artifacts were rate limited until the timeout")
+    if capture.screenshot:
+        key = _blob_key(domain.id, scan.id, "screenshot.png")
+        if await _store(blob, key, capture.screenshot, "image/png", soft_errors):
+            scan.screenshot_key = key
+    if capture.dom is not None:
+        key = _blob_key(domain.id, scan.id, "dom.html")
+        if await _store(blob, key, capture.dom.encode("utf-8"), "text/html", soft_errors):
+            scan.dom_key = key
+    if capture.har is not None:
+        key = _blob_key(domain.id, scan.id, "har.json")
+        har_bytes = json.dumps(capture.har).encode("utf-8")
+        if await _store(blob, key, har_bytes, "application/json", soft_errors):
+            scan.har_key = key
 
     # DNS snapshot (NS/MX/TXT/SPF/DMARC); `collect` never raises, but stay defensive.
     try:
@@ -255,10 +300,11 @@ async def finalize_scan(session, scan: Scan, domain: Domain) -> bool:
             "; ".join(soft_errors),
         )
 
-    highlights = parse_highlights(result)
+    result = capture.result
+    highlights = providers.highlights(scan.scanner, result)
     scan.result = result
-    scan.final_url = highlights["final_url"]
-    scan.page_title = highlights["title"]
+    scan.final_url = _clip(highlights["final_url"], 2048)
+    scan.page_title = _clip(highlights["title"], 1024)
     scan.verdict_malicious = highlights["malicious"]
     scan.status = ScanStatus.COMPLETED
     scan.completed_at = utcnow()
@@ -294,8 +340,17 @@ async def _load_artifacts(blob, scan: Scan) -> ScanArtifacts:
         har = json.loads(await blob.get(scan.har_key))
     if scan.screenshot_key and await blob.exists(scan.screenshot_key):
         screenshot = await blob.get(scan.screenshot_key)
+    scanner_name = scan.scanner or providers.DEFAULT_SCANNER
     return ScanArtifacts(
-        result=scan.result, dom=dom, har=har, screenshot=screenshot, dns=scan.dns_records
+        result=scan.result,
+        dom=dom,
+        har=har,
+        screenshot=screenshot,
+        dns=scan.dns_records,
+        scanner=scanner_name,
+        highlights=(
+            providers.highlights(scanner_name, scan.result) if scan.result is not None else None
+        ),
     )
 
 

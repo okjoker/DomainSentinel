@@ -17,10 +17,12 @@ function Stat({ label, value }: { label: string; value: React.ReactNode }) {
   );
 }
 
-function Unavailable() {
+function Unavailable({ reason }: { reason?: string }) {
   return (
     <p className="text-sm text-slate-500">
-      This artifact was not available for one of the scans, so no comparison could be made.
+      {reason === "scanner_changed"
+        ? "Not compared: these scans were made with different scanners."
+        : "This artifact was not available for one of the scans, so no comparison could be made."}
     </p>
   );
 }
@@ -53,7 +55,7 @@ export function ScreenshotPanel({
   diffId: number;
   hasOverlay: boolean;
 }) {
-  if (!diff?.available) return <Unavailable />;
+  if (!diff?.available) return <Unavailable reason={diff?.reason} />;
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -97,7 +99,7 @@ export function ScreenshotPanel({
 }
 
 export function DomPanel({ diff }: { diff: DomDiff }) {
-  if (!diff?.available) return <Unavailable />;
+  if (!diff?.available) return <Unavailable reason={diff?.reason} />;
   if (!diff.changed) return <p className="text-sm text-slate-400">No DOM changes detected.</p>;
   return (
     <div className="space-y-3">
@@ -124,7 +126,7 @@ export function DomPanel({ diff }: { diff: DomDiff }) {
 }
 
 export function HarPanel({ diff }: { diff: HarDiff }) {
-  if (!diff?.available) return <Unavailable />;
+  if (!diff?.available) return <Unavailable reason={diff?.reason} />;
   const sections: [string, string[], "add" | "remove"][] = [
     ["New hosts contacted", diff.added_hosts ?? [], "add"],
     ["Hosts no longer contacted", diff.removed_hosts ?? [], "remove"],
@@ -241,7 +243,7 @@ function Change({ label, from, to }: { label: string; from: React.ReactNode; to:
 }
 
 export function VerdictPanel({ diff }: { diff: ResultDiff }) {
-  if (!diff?.available) return <Unavailable />;
+  if (!diff?.available) return <Unavailable reason={diff?.reason} />;
   if (!diff.changed)
     return <p className="text-sm text-slate-400">No verdict, technology or metadata changes.</p>;
   return (

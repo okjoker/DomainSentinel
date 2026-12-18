@@ -1,6 +1,18 @@
 // Small presentation helpers shared across pages.
 
-import type { DomainSeverity } from "./api";
+import type { DomainSeverity, ScannerName } from "./api";
+
+// Scanner names for when /api/info has not loaded yet; the UI otherwise uses
+// the labels the API serves.
+export const SCANNER_LABELS: Record<ScannerName, { label: string; short: string }> = {
+  cloudflare: { label: "Cloudflare URL Scanner", short: "Cloudflare" },
+  siteshot: { label: "Site-Shot", short: "Site-Shot" },
+  gti: { label: "Google Threat Intelligence", short: "GTI" },
+};
+
+export function scannerShortLabel(name: string): string {
+  return SCANNER_LABELS[name as ScannerName]?.short ?? name;
+}
 
 // Timestamps within this many seconds of "now" in the future are treated as
 // clock skew and shown as "just now" rather than "in the future".

@@ -63,6 +63,22 @@ _COLUMN_MIGRATIONS = [
     # are filled in by _backfill_domain_severity, and an older revision still
     # serving mid-deploy inserts without it (schemas.domain_to_out covers that).
     ("domains", "severity", "VARCHAR(16)"),
+    # Scanner choice. The DEFAULT fills existing rows (every domain and scan so
+    # far used Cloudflare) and inserts from an older revision mid-deploy; the
+    # code also reads NULL as "cloudflare".
+    ("domains", "scanner", "VARCHAR(32) DEFAULT 'cloudflare'"),
+    ("scans", "scanner", "VARCHAR(32) DEFAULT 'cloudflare'"),
+    # NULL means "not chosen": the domain keeps following CF_VISIBILITY, which is
+    # what it has been scanned with so far.
+    ("domains", "visibility", "VARCHAR(16)"),
+    ("scans", "visibility", "VARCHAR(16)"),
+]
+
+# Columns widened after the initial release, as (table, column, length). Postgres
+# only: SQLite does not enforce VARCHAR lengths, and cannot ALTER COLUMN anyway.
+_COLUMN_WIDENINGS = [
+    # Provider scan refs: GTI analysis ids (~77 chars) outgrew Cloudflare's uuids.
+    ("scans", "cf_scan_id", 255),
 ]
 
 # Indexes added after the initial release. create_all only creates indexes
@@ -128,6 +144,21 @@ def _apply_column_migrations(conn) -> None:
                     backfill(conn)
 
 
+def _apply_column_widenings(conn) -> None:
+    if conn.dialect.name != "postgresql":
+        return
+    inspector = sa_inspect(conn)
+    tables = set(inspector.get_table_names())
+    for table, column, length in _COLUMN_WIDENINGS:
+        if table not in tables:
+            continue  # create_all builds it at the current width
+        current = next((c for c in inspector.get_columns(table) if c["name"] == column), None)
+        current_length = getattr(current["type"], "length", None) if current else None
+        if current_length is not None and current_length < length:
+            # Widening a varchar is a catalog-only change on Postgres (no rewrite).
+            conn.execute(text(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({length})"))
+
+
 def _index_missing(conn, table: str, index: str) -> bool:
     inspector = sa_inspect(conn)
     if table not in inspector.get_table_names():
@@ -165,5 +196,6 @@ async def init_db() -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(_apply_column_migrations)
+        await conn.run_sync(_apply_column_widenings)
         await conn.run_sync(Base.metadata.create_all)
     await _apply_index_migrations()

@@ -24,10 +24,26 @@ class Settings(BaseSettings):
     cf_api_token: str = ""
     cf_account_id: str = ""
     cf_api_base: str = "https://api.cloudflare.com/client/v4"
+    # Default visibility for domains that have not chosen one: "Unlisted" (private)
+    # or "Public". Each domain can override it (see Domain.visibility).
     cf_visibility: str = "Unlisted"
     # When true (or when no credentials are configured) a synthetic scanner is used
-    # so the whole app runs offline for local dev, demos and tests.
+    # so the whole app runs offline for local dev, demos and tests. CF_FAKE=true
+    # also forces Site-Shot and GTI into synthetic mode (see services/providers.py).
     cf_fake: bool = False
+
+    # --- Site-Shot screenshot API (https://www.site-shot.com/) ---
+    siteshot_api_key: str = ""
+    siteshot_api_base: str = "https://api.site-shot.com/"
+    # Capture timeout handed to Site-Shot (it allows up to 120 s). Keep it well
+    # under SCAN_POLL_TIMEOUT_SECONDS, which bounds the whole scan.
+    siteshot_timeout_seconds: int = 60
+
+    # --- Google Threat Intelligence (VirusTotal API v3) ---
+    gti_api_key: str = ""
+    gti_api_base: str = "https://www.virustotal.com/api/v3"
+    # Sent as the x-tool header; GTI only returns gti_assessment when it is set.
+    gti_tool_name: str = "domainsentinel"
 
     # --- Database (SQLAlchemy async URL) ---
     database_url: str = "sqlite+aiosqlite:///./data/domainsentinel.db"
@@ -73,6 +89,11 @@ class Settings(BaseSettings):
     @property
     def use_fake_cloudflare(self) -> bool:
         return self.cf_fake or not (self.cf_api_token and self.cf_account_id)
+
+    @property
+    def default_visibility(self) -> str:
+        """``CF_VISIBILITY`` as a domain visibility: "public" or "private"."""
+        return "public" if self.cf_visibility.strip().lower() == "public" else "private"
 
 
 @lru_cache

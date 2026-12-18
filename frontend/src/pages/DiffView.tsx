@@ -4,6 +4,7 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import { api } from "../api";
 import { DnsPanel, DomPanel, HarPanel, ScreenshotPanel, VerdictPanel } from "../components/diffPanels";
+import { scannerShortLabel } from "../format";
 import { ErrorState, SeverityBadge, SignalChip, Spinner } from "../ui";
 
 type Tab = "screenshot" | "dom" | "har" | "dns" | "verdict";
@@ -21,7 +22,8 @@ export default function DiffView() {
   const [params] = useSearchParams();
   const fromId = Number(params.get("from"));
   const toId = Number(params.get("to"));
-  const [tab, setTab] = useState<Tab>("screenshot");
+  // null until the user picks one: the default depends on the diff (see below).
+  const [pickedTab, setTab] = useState<Tab | null>(null);
 
   const { data: diff, isLoading, isError, error } = useQuery({
     queryKey: ["diff", domainId, fromId, toId],
@@ -35,6 +37,8 @@ export default function DiffView() {
   if (!diff) return null;
 
   const s = diff.summary;
+  // Across a scanner switch only DNS was compared, so open on that.
+  const tab: Tab = pickedTab ?? (s.scanner_change ? "dns" : "screenshot");
 
   return (
     <div className="flex flex-col gap-5">
@@ -56,6 +60,15 @@ export default function DiffView() {
           )}
         </div>
       </div>
+
+      {s.scanner_change && (
+        <div className="card border-amber-800 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">
+          These scans used different scanners ({scannerShortLabel(s.scanner_change.from)} →{" "}
+          {scannerShortLabel(s.scanner_change.to)}), so only DNS records were compared. Each
+          scanner renders and judges a page its own way; the next{" "}
+          {scannerShortLabel(s.scanner_change.to)} scan will be compared in full.
+        </div>
+      )}
 
       <div className="flex gap-1 border-b border-ink-700">
         {TABS.map((t) => (

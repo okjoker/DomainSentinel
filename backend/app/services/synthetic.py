@@ -212,6 +212,74 @@ def make_har(content: dict) -> dict:
     }
 
 
+_GTI_ENGINES = [
+    "Google Safebrowsing",
+    "Kaspersky",
+    "Fortinet",
+    "BitDefender",
+    "Sophos",
+    "ESET",
+    "Webroot",
+    "CRDF",
+    "alphaMountain.ai",
+    "Forcepoint ThreatSeeker",
+]
+
+
+def make_gti_report(content: dict) -> dict:
+    """Mimic the parts of a GTI / VirusTotal v3 URL object that DomainSentinel reads."""
+    rng = random.Random(content["scan_seed"] ^ 0x671)
+    malicious = content["malicious"]
+    flagged = set(rng.sample(_GTI_ENGINES, k=rng.randint(3, 6))) if malicious else set()
+    # Clean scans occasionally pick up a lone "suspicious" engine, like real feeds do.
+    suspicious = {rng.choice(_GTI_ENGINES)} if not malicious and rng.random() < 0.15 else set()
+
+    results = {}
+    for engine in _GTI_ENGINES:
+        if engine in flagged:
+            category, verdict = "malicious", rng.choice(["phishing", "malware", "malicious"])
+        elif engine in suspicious:
+            category, verdict = "suspicious", "suspicious"
+        else:
+            category, verdict = rng.choice([("harmless", "clean"), ("undetected", "unrated")])
+        results[engine] = {
+            "category": category,
+            "engine_name": engine,
+            "method": "blacklist",
+            "result": verdict,
+        }
+    stats = {
+        key: sum(1 for r in results.values() if r["category"] == key)
+        for key in ("harmless", "malicious", "suspicious", "undetected", "timeout")
+    }
+
+    url = content["url"]
+    return {
+        "id": hashlib.sha256(url.encode()).hexdigest(),
+        "type": "url",
+        "attributes": {
+            "url": url,
+            "last_final_url": url,
+            "title": content["title"],
+            "last_http_response_code": 200,
+            "last_analysis_date": 1_700_000_000 + content["scan_seed"] % 10_000_000,
+            "last_analysis_stats": stats,
+            "last_analysis_results": results,
+            "categories": {"Forcepoint ThreatSeeker": "information technology"},
+            "outgoing_links": [f"https://{h}/" for h in content["volatile_hosts"]],
+            "redirection_chain": [url],
+            "threat_names": ["Coinhive"] if malicious else [],
+            "reputation": -12 if malicious else 0,
+            "gti_assessment": {
+                "verdict": {"value": "VERDICT_MALICIOUS" if malicious else "VERDICT_UNDETECTED"},
+                "severity": {"value": "SEVERITY_HIGH" if malicious else "SEVERITY_NONE"},
+                "threat_score": {"value": rng.randint(70, 100) if malicious else rng.randint(0, 10)},
+                "description": "Synthetic assessment (demo mode).",
+            },
+        },
+    }
+
+
 def make_result(content: dict, scan_uuid: str) -> dict:
     """Mimic the parts of a Cloudflare v2 result JSON that DomainSentinel reads."""
     return {
