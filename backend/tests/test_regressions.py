@@ -74,7 +74,7 @@ def test_domain_is_scheduled_even_without_an_initial_scan(client):
     It was only ever set by a *successful* scan, so such a domain was never
     picked up by the scheduler and was silently never monitored.
     """
-    detail = _ingest(client, "unscanned.test", interval_hours=1)
+    detail = _ingest(client, "unscanned.test", severity="high")
     assert detail["next_scan_at"] is not None
 
     _make_due(client, detail["id"])
@@ -93,7 +93,7 @@ def test_domain_still_scheduled_after_a_failed_first_scan(client, monkeypatch):
         raise RuntimeError("submit boom")
 
     monkeypatch.setattr(FakeCloudflareClient, "create_scan", boom)
-    detail = _ingest(client, "failfirst.test", interval_hours=1, scan_now=True)
+    detail = _ingest(client, "failfirst.test", severity="high", scan_now=True)
     client.post("/api/cron/tick")
 
     after = client.get(f"/api/domains/{detail['id']}").json()
@@ -119,11 +119,13 @@ def _make_due(client, domain_id):
     asyncio.run(_run())
 
 
-def test_shortening_the_interval_rebases_the_schedule(client):
-    detail = _ingest(client, "interval.test", interval_hours=48)
+def test_raising_severity_rebases_the_schedule(client):
+    """Raising severity shortens the cadence, so it must take effect now
+    rather than after the previously scheduled (far future) run."""
+    detail = _ingest(client, "interval.test", severity="low")
     before = detail["next_scan_at"]
     updated = client.patch(
-        f"/api/domains/{detail['id']}", json={"interval_hours": 1}
+        f"/api/domains/{detail['id']}", json={"severity": "high"}
     ).json()
     assert updated["next_scan_at"] < before
 

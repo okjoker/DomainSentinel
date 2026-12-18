@@ -131,9 +131,10 @@ gcloud scheduler jobs create http domainsentinel-tick \
   --headers "X-Cron-Secret=$CRON_SECRET"
 ```
 
-The tick submits due rescans and advances any in-flight scans. Tune the cron
-schedule and per-domain `interval_hours` to taste (mind Cloudflare's URL Scanner
-rate limits).
+The tick submits due rescans and advances any in-flight scans. Each domain's
+rescan cadence comes from its severity tag (`high` daily, `medium` weekly, `low`
+monthly); tune the cron schedule to taste (mind Cloudflare's URL Scanner rate
+limits).
 
 ## 7. Verify
 

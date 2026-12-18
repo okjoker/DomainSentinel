@@ -8,9 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..config import get_settings
 from ..db import get_session
-from ..models import Diff, Domain, Scan, utcnow
+from ..models import Diff, Domain, Scan, interval_for_severity, utcnow
 from ..storage import get_blob_store
 from ..schemas import (
     DomainCreate,
@@ -61,11 +60,13 @@ async def _domain_detail(session: AsyncSession, domain_id: int) -> DomainDetail:
 
 @router.post("", response_model=DomainDetail, status_code=201)
 async def create_domain(payload: DomainCreate, session: AsyncSession = Depends(get_session)):
-    settings = get_settings()
-    interval = payload.interval_hours or settings.default_scan_interval_hours
+    # Severity is the only input to the cadence; interval_hours is what the
+    # scheduler reads, so it is always set from it.
+    interval = interval_for_severity(payload.severity)
     domain = Domain(
         url=_normalize_url(payload.url),
         label=payload.label,
+        severity=payload.severity,
         interval_hours=interval,
         active=True,
         # Schedule the first recurring scan up front. finalize_scan keeps this
@@ -131,13 +132,16 @@ async def update_domain(
     domain = await _get_domain_or_404(session, domain_id)
     if payload.label is not None:
         domain.label = payload.label
-    if payload.interval_hours is not None and payload.interval_hours != domain.interval_hours:
-        domain.interval_hours = payload.interval_hours
-        # Re-base the next run, so shortening the interval takes effect now
-        # rather than after the previously scheduled (far future) time.
-        domain.next_scan_at = (domain.last_scan_at or utcnow()) + timedelta(
-            hours=payload.interval_hours
-        )
+    if payload.severity is not None:
+        interval = interval_for_severity(payload.severity)
+        # Also re-applied when only the cadence is off (a row last written by an
+        # older revision); a true no-op leaves the schedule alone.
+        if payload.severity != domain.severity or domain.interval_hours != interval:
+            domain.severity = payload.severity
+            domain.interval_hours = interval
+            # Re-base the next run, so raising the severity takes effect now
+            # rather than after the previously scheduled (far future) time.
+            domain.next_scan_at = (domain.last_scan_at or utcnow()) + timedelta(hours=interval)
     if payload.active is not None:
         domain.active = payload.active
     await session.commit()

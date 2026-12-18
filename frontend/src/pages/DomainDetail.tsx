@@ -1,10 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
-import { api, type DnsRecords, type Scan } from "../api";
+import { api, type DnsRecords, type DomainSeverity, type Scan } from "../api";
 import { DNS_TYPE_LABELS } from "../components/diffPanels";
-import { isInFlight, timeAgo } from "../format";
-import { Badge, EmptyState, ErrorState, SeverityBadge, SignalChip, Spinner, StatusBadge } from "../ui";
+import { isInFlight, scanCadence, timeAgo } from "../format";
+import {
+  Badge,
+  DomainSeveritySelect,
+  DomainSeverityTag,
+  EmptyState,
+  ErrorState,
+  SeverityBadge,
+  SignalChip,
+  Spinner,
+  StatusBadge,
+} from "../ui";
 
 export default function DomainDetail() {
   const { id } = useParams();
@@ -32,6 +42,17 @@ export default function DomainDetail() {
     },
   });
 
+  const severityMutation = useMutation({
+    mutationFn: (severity: DomainSeverity) => api.updateDomain(domainId, { severity }),
+    // Returning the refetch keeps the mutation pending until fresh data lands,
+    // so the select keeps showing the new value instead of flicking back.
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["domain", domainId] }),
+        queryClient.invalidateQueries({ queryKey: ["domains"] }),
+      ]),
+  });
+
   if (isLoading) return <Spinner label="Loading domain…" />;
   if (isError) return <ErrorState error={error} />;
   if (!data) return null;
@@ -46,9 +67,12 @@ export default function DomainDetail() {
           <Link to="/" className="text-xs text-sky-400 hover:underline">
             ← all domains
           </Link>
-          <h1 className="mt-1 truncate text-xl font-semibold text-white">
-            {data.label || data.url}
-          </h1>
+          <div className="mt-1 flex items-center gap-2">
+            <h1 className="truncate text-xl font-semibold text-white">
+              {data.label || data.url}
+            </h1>
+            <DomainSeverityTag severity={data.severity} intervalHours={data.interval_hours} />
+          </div>
           <a
             href={data.url}
             target="_blank"
@@ -58,11 +82,20 @@ export default function DomainDetail() {
             {data.url}
           </a>
           <div className="mt-1 text-xs text-slate-500">
-            Last scanned {timeAgo(data.last_scan_at)} · every {data.interval_hours}h ·{" "}
+            Last scanned {timeAgo(data.last_scan_at)} · scans {scanCadence(data.interval_hours)} ·{" "}
             {data.active ? "active" : "paused"}
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-2 text-xs text-slate-400">
+            Severity
+            <DomainSeveritySelect
+              className="w-auto"
+              value={severityMutation.isPending ? severityMutation.variables : data.severity}
+              disabled={severityMutation.isPending}
+              onChange={(severity) => severityMutation.mutate(severity)}
+            />
+          </label>
           <button
             className="btn-primary"
             onClick={() => scanMutation.mutate()}
@@ -90,6 +123,8 @@ export default function DomainDetail() {
         </div>
       </div>
 
+      {severityMutation.isError && <ErrorState error={severityMutation.error} />}
+
       {latest && (
         <section className="card p-4">
           <div className="mb-2 flex items-center justify-between">
@@ -102,7 +137,7 @@ export default function DomainDetail() {
             </Link>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <SeverityBadge severity={latest.severity} />
+            <SeverityBadge severity={latest.severity} title="Severity of the latest change" />
             {latest.changed ? (
               latest.summary.signals.map((s) => <SignalChip key={s} signal={s} />)
             ) : (

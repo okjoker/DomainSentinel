@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from sqlalchemy import event
+from sqlalchemy import case, event, func, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -59,6 +59,10 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 # tables, so they are backfilled with ADD COLUMN (works on SQLite and Postgres).
 _COLUMN_MIGRATIONS = [
     ("scans", "dns_records", "JSON"),
+    # Nullable when added this way (NOT NULL only on fresh tables): existing rows
+    # are filled in by _backfill_domain_severity, and an older revision still
+    # serving mid-deploy inserts without it (schemas.domain_to_out covers that).
+    ("domains", "severity", "VARCHAR(16)"),
 ]
 
 # Indexes added after the initial release. create_all only creates indexes
@@ -73,6 +77,44 @@ _INDEX_MIGRATIONS = [
 ]
 
 
+def _backfill_domain_severity(conn) -> None:
+    """Tag domains that predate ``severity`` from the interval they already have.
+
+    The SQL form of ``models.severity_for_interval`` (the first tier whose cadence
+    covers the interval, else the slowest; NULL counts as the most frequent), built
+    from the same mapping. interval_hours is then snapped to that tier's cadence so
+    tag and schedule agree. Every existing domain was on the 24h default, so they
+    become "high" and stay daily. Only NULL severities are touched: idempotent.
+    """
+    # Imported here, not at module level: models imports Base from this module.
+    from .models import SEVERITY_INTERVAL_HOURS, Domain
+
+    tiers = sorted(SEVERITY_INTERVAL_HOURS.items(), key=lambda item: item[1])
+    *faster, (slowest, slowest_hours) = tiers
+    domains = Domain.__table__
+    # Core expressions rather than text(): the bound values get typed (and cast
+    # on asyncpg), which untyped parameters in CASE ... THEN would not be.
+    legacy = func.coalesce(domains.c.interval_hours, tiers[0][1])
+    conn.execute(
+        update(domains)
+        .where(domains.c.severity.is_(None))
+        .values(
+            # Both SET expressions read the row as it was before the update.
+            severity=case(*[(legacy <= hours, name) for name, hours in faster], else_=slowest),
+            interval_hours=case(
+                *[(legacy <= hours, hours) for _, hours in faster], else_=slowest_hours
+            ),
+        )
+    )
+
+
+# Data fixes for a column in _COLUMN_MIGRATIONS, run in the same transaction
+# right after it is added to an existing table. Fresh tables never need them.
+_COLUMN_BACKFILLS = {
+    ("domains", "severity"): _backfill_domain_severity,
+}
+
+
 def _apply_column_migrations(conn) -> None:
     inspector = sa_inspect(conn)
     tables = set(inspector.get_table_names())
@@ -81,6 +123,9 @@ def _apply_column_migrations(conn) -> None:
             existing = {c["name"] for c in inspector.get_columns(table)}
             if column not in existing:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
+                backfill = _COLUMN_BACKFILLS.get((table, column))
+                if backfill is not None:
+                    backfill(conn)
 
 
 def _index_missing(conn, table: str, index: str) -> bool:

@@ -4,7 +4,14 @@ import { Link } from "react-router-dom";
 import { api } from "../api";
 import AddDomainForm from "../components/AddDomainForm";
 import { isInFlight, timeAgo } from "../format";
-import { EmptyState, ErrorState, SeverityBadge, Spinner, StatusBadge } from "../ui";
+import {
+  DomainSeverityTag,
+  EmptyState,
+  ErrorState,
+  SeverityBadge,
+  Spinner,
+  StatusBadge,
+} from "../ui";
 
 export default function Dashboard() {
   const { data, isLoading, isError, error } = useQuery({
@@ -43,6 +50,7 @@ export default function Dashboard() {
                     <span className="truncate font-medium text-slate-100">
                       {d.label || d.url}
                     </span>
+                    <DomainSeverityTag severity={d.severity} intervalHours={d.interval_hours} />
                     {d.last_diff_changed && (
                       <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400" title="changed" />
                     )}
@@ -54,7 +62,10 @@ export default function Dashboard() {
                   <span className="hidden w-20 text-right sm:inline">
                     {timeAgo(d.last_scan_at)}
                   </span>
-                  <SeverityBadge severity={d.last_diff_severity} />
+                  <SeverityBadge
+                    severity={d.last_diff_severity}
+                    title="Severity of the latest change"
+                  />
                   <StatusBadge status={d.last_scan_status} />
                 </div>
               </Link>
